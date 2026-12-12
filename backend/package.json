@@ -1,0 +1,14 @@
+{
+  "name": "rf-mesh-sim-backend",
+  "version": "1.0.0",
+  "description": "Backend simulation server for Depth-Aware Fault-Tolerant Wireless RFID Mesh Topology (v4)",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
