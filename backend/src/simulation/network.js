@@ -69,6 +69,17 @@ export class MeshNode {
         ? childCount / Math.max(this.maxChildren, 1)
         : 0;
 
+    let delayPct = 0;
+    if (!this.alive || this.state === NODE_STATE.DEAD || this.state === NODE_STATE.ORPHANED) {
+      delayPct = 100;
+    } else {
+      const hopDelay = this.depth * 12;
+      const bridgePenalty = this.state === NODE_STATE.BRIDGED ? 15 : 0;
+      const retryDelay = Math.round(this.errorRate * 40);
+      const phiJitter = Math.min(20, Math.round((this.phiMonitor.lastPhi / 8.0) * 20));
+      delayPct = Math.max(0, Math.min(100, hopDelay + bridgePenalty + retryDelay + phiJitter));
+    }
+
     return {
       nodeId: this.nodeId,
       label: this.label,
@@ -86,6 +97,7 @@ export class MeshNode {
       y: this.y,
       state: this.state,
       errorRate: this.errorRate,
+      delayPct,
       flapCount: this.flapCount,
       pdr: this.pdr,
       cb: this.cb.toJSON(),

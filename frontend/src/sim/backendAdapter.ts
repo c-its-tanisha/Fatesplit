@@ -33,6 +33,7 @@ interface BackendNodeRaw {
   x?: number;
   state: string;
   errorRate: number;
+  delayPct?: number;
   flapCount: number;
   pdr: number;
   cb?: {
@@ -151,6 +152,16 @@ function normalizeSnapshot(raw: BackendSnapshotData): MeshSnapshot {
       brokenLinks: n.brokenLinks ?? [],
       state: (n.state as NodeState) ?? 'NORMAL',
       errorRate: n.errorRate ?? 0,
+      delayPct:
+        n.delayPct ??
+        (n.alive
+          ? Math.min(
+              100,
+              n.depth * 12 +
+                (n.state === 'BRIDGED' ? 15 : 0) +
+                Math.round((n.errorRate ?? 0) * 40)
+            )
+          : 100),
       flapCount: n.flapCount ?? 0,
       pdr: n.pdr ?? 1,
       phiValue: n.phi?.phi ?? 0.42,

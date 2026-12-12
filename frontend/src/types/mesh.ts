@@ -51,6 +51,7 @@ export interface MeshNode {
   brokenLinks: string[];
   state: NodeState;
   errorRate: number;
+  delayPct?: number;
   flapCount: number;
   pdr: number;
   phiValue: number;

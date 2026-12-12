@@ -133,6 +133,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           </div>
           <div className="kv-cell">
+            <div className="kv-k">Error / Delay %</div>
+            <div className="kv-v">
+              {node.alive ? Math.round(node.errorRate * 100) : 100}% err ·{' '}
+              {node.delayPct ??
+                (node.alive
+                  ? Math.min(
+                      100,
+                      node.depth * 12 +
+                        (node.state === 'BRIDGED' ? 15 : 0) +
+                        Math.round(node.errorRate * 40)
+                    )
+                  : 100)}
+              % dly
+            </div>
+          </div>
+          <div className="kv-cell">
             <div className="kv-k">PDR / Flaps</div>
             <div className="kv-v">
               {Math.round(node.pdr * 100)}% · {node.flapCount}

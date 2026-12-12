@@ -457,8 +457,8 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
           const isSelected = node.nodeId === selectedNodeId;
           const color = stateColor(node);
           const isAp = apSet.has(node.nodeId);
-          const w = node.role === 'SOURCE' ? 124 : 112;
-          const h = 48;
+          const w = node.role === 'SOURCE' ? 128 : 118;
+          const h = 60;
 
           return (
             <g
@@ -545,7 +545,7 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                 {node.state}
               </text>
 
-              {/* Bottom Telemetry Strip: CB / AP / BUF */}
+              {/* Bottom Telemetry Strip: CB / BUF */}
               <text
                 x={11}
                 y={42}
@@ -557,6 +557,46 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                 {node.cb.state !== 'CLOSED' ? ` · CB:${node.cb.state}` : ''}
                 {node.localBufferCount > 0 ? ` · BUF:${node.localBufferCount}` : ''}
               </text>
+
+              {/* Error % and Delay % on every node */}
+              {(() => {
+                const errPct = node.alive ? Math.round(node.errorRate * 100) : 100;
+                const delayPct =
+                  node.delayPct ??
+                  (node.alive
+                    ? Math.min(
+                        100,
+                        node.depth * 12 +
+                          (node.state === 'BRIDGED' ? 15 : 0) +
+                          Math.round(node.errorRate * 40)
+                      )
+                    : 100);
+                return (
+                  <g>
+                    <text
+                      x={11}
+                      y={54}
+                      fill={errPct > 20 ? '#EF4444' : errPct > 0 ? '#F59E0B' : '#94A3B8'}
+                      fontSize={8}
+                      fontWeight={600}
+                      fontFamily="IBM Plex Mono, monospace"
+                    >
+                      ERR:{errPct}%
+                    </text>
+                    <text
+                      x={w - 7}
+                      y={54}
+                      textAnchor="end"
+                      fill={delayPct >= 50 ? '#EF4444' : delayPct >= 25 ? '#F59E0B' : '#22D3EE'}
+                      fontSize={8}
+                      fontWeight={600}
+                      fontFamily="IBM Plex Mono, monospace"
+                    >
+                      DLY:{delayPct}%
+                    </text>
+                  </g>
+                );
+              })()}
 
               {/* Tarjan Articulation Point Badge */}
               {isAp && (

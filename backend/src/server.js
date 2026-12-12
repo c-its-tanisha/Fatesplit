@@ -271,7 +271,7 @@ export function createSimulationServer() {
             network.handleFailuresAndRecover();
           }
           const snapshot = broadcastState();
-          return sendJson(res, 200, { node: node.toJSON(network), snapshot });
+          return sendJson(res, 200, { node: node.toJSON(network), ...snapshot });
         }
 
         if (req.method === "DELETE") {
