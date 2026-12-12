@@ -1,5 +1,6 @@
 import {
   CB_STATE,
+  DEFAULT_HB_INTERVAL_MS,
   HYSTERESIS_MARGIN,
   LOAD_SHED_RATIO,
   MAX_DEPTH,
@@ -7,6 +8,7 @@ import {
   NODE_STATE,
   PKT_TYPE,
   RSSI_MIN_DBM,
+  SOURCE_MIN_RSSI_DBM,
   depthBonus,
   normalizeRssi,
 } from "./constants.js";
@@ -47,6 +49,8 @@ export class MeshNode {
     // NORMAL, DEGRADED, DEAD, BRIDGED, ISOLATED_LOCAL, ORPHANED, FENCED, REBOOTED
     this.state = NODE_STATE.NORMAL;
     this.errorRate = 0.0;
+    this.customDelayPct = null;
+    this._delayShedTier = 0;
     this.flapCount = 0;
     this.pdr = 1.0;
 
@@ -60,6 +64,23 @@ export class MeshNode {
     this.localBufferCount = 0;
     this.localBufferEvents = [];
     this.seqNum = 0;
+    this.hbIntervalMs = DEFAULT_HB_INTERVAL_MS;
+    this.nextHbMs = DEFAULT_HB_INTERVAL_MS;
+    this.lastHbRxMs = 0;
+  }
+
+  getEffectiveDelayPct() {
+    if (!this.alive || this.state === NODE_STATE.DEAD || this.state === NODE_STATE.ORPHANED) {
+      return 100;
+    }
+    if (this.customDelayPct !== null && this.customDelayPct !== undefined) {
+      return Math.max(0, Math.min(100, Math.round(this.customDelayPct)));
+    }
+    const hopDelay = this.depth * 12;
+    const bridgePenalty = this.state === NODE_STATE.BRIDGED ? 15 : 0;
+    const retryDelay = Math.round(this.errorRate * 40);
+    const phiJitter = Math.min(20, Math.round((this.phiMonitor.lastPhi / 8.0) * 20));
+    return Math.max(0, Math.min(100, hopDelay + bridgePenalty + retryDelay + phiJitter));
   }
 
   toJSON(network) {
@@ -69,16 +90,7 @@ export class MeshNode {
         ? childCount / Math.max(this.maxChildren, 1)
         : 0;
 
-    let delayPct = 0;
-    if (!this.alive || this.state === NODE_STATE.DEAD || this.state === NODE_STATE.ORPHANED) {
-      delayPct = 100;
-    } else {
-      const hopDelay = this.depth * 12;
-      const bridgePenalty = this.state === NODE_STATE.BRIDGED ? 15 : 0;
-      const retryDelay = Math.round(this.errorRate * 40);
-      const phiJitter = Math.min(20, Math.round((this.phiMonitor.lastPhi / 8.0) * 20));
-      delayPct = Math.max(0, Math.min(100, hopDelay + bridgePenalty + retryDelay + phiJitter));
-    }
+    const delayPct = this.getEffectiveDelayPct();
 
     return {
       nodeId: this.nodeId,
@@ -98,11 +110,13 @@ export class MeshNode {
       state: this.state,
       errorRate: this.errorRate,
       delayPct,
+      customDelayPct: this.customDelayPct,
       flapCount: this.flapCount,
       pdr: this.pdr,
       cb: this.cb.toJSON(),
       phi: this.phiMonitor.toJSON(),
       localBufferCount: this.localBufferCount,
+      hbIntervalMs: this.hbIntervalMs,
       rfRssi: { ...this.rfRssi },
       brokenLinks: Array.from(this.brokenLinks),
     };
@@ -114,11 +128,159 @@ export class DepthAwareRFIDNetwork {
     this.name = name;
     this.nodes = new Map();
     this.tick = 0;
+    this.nowMs = 0;
     this.packetSeq = 0;
     this.logs = [];
     this.packets = [];
     this.rfidEvents = [];
+    this.schedules = [];
     this.deliveredTagCount = 0;
+    this.stats = {
+      hbSent: 0,
+      hbDelivered: 0,
+      hbDropped: 0,
+      customSent: 0,
+      customDelivered: 0,
+      customDropped: 0,
+    };
+  }
+
+  setHeartbeatInterval(nodeId, intervalMs) {
+    const node = this.nodes.get(nodeId);
+    if (!node) return null;
+    node.hbIntervalMs = Math.max(100, Math.round(intervalMs));
+    node.nextHbMs = this.nowMs + node.hbIntervalMs;
+    return node;
+  }
+
+  scheduleCustomPacket(srcId, dstId, pktType, payload, intervalMs, startAtMs = null) {
+    const firstTx =
+      startAtMs === null ? this.nowMs + intervalMs : startAtMs;
+    const sched = {
+      srcId,
+      dstId,
+      pktType,
+      payload,
+      intervalMs: Math.max(50, Math.round(intervalMs)),
+      nextSendMs: firstTx,
+    };
+    this.schedules.push(sched);
+    return sched;
+  }
+
+  _traceRoute(srcId, dstId) {
+    if (srcId === dstId) return [srcId];
+    const srcNode = this.nodes.get(srcId);
+    if (!srcNode) return null;
+    if (srcNode.rfRssi[dstId] !== undefined && !srcNode.brokenLinks.has(dstId)) {
+      return [srcId, dstId];
+    }
+
+    const srcChain = [srcId];
+    let cur = srcNode.uplinkParent;
+    while (cur && !srcChain.includes(cur)) {
+      srcChain.push(cur);
+      cur = this.nodes.get(cur)?.uplinkParent ?? null;
+    }
+
+    const dstChain = [dstId];
+    cur = this.nodes.get(dstId)?.uplinkParent ?? null;
+    while (cur && !dstChain.includes(cur)) {
+      dstChain.push(cur);
+      cur = this.nodes.get(cur)?.uplinkParent ?? null;
+    }
+
+    for (let i = 0; i < srcChain.length; i++) {
+      const anc = srcChain[i];
+      const j = dstChain.indexOf(anc);
+      if (j !== -1) {
+        return [...srcChain.slice(0, i + 1), ...dstChain.slice(0, j).reverse()];
+      }
+    }
+    return null;
+  }
+
+  sendPacket(srcId, dstId, pktType, payload = "") {
+    const isHb = pktType === "HB" || pktType === "BEACON_RX";
+    if (isHb) this.stats.hbSent += 1;
+    else this.stats.customSent += 1;
+
+    const src = this.nodes.get(srcId);
+    const dst = this.nodes.get(dstId);
+    if (!src || !dst || !src.alive || !dst.alive || !src.txEnabled) {
+      if (isHb) this.stats.hbDropped += 1;
+      else this.stats.customDropped += 1;
+      return false;
+    }
+
+    const path = this._traceRoute(srcId, dstId);
+    if (!path) {
+      if (isHb) this.stats.hbDropped += 1;
+      else this.stats.customDropped += 1;
+      return false;
+    }
+
+    for (let i = 0; i < path.length - 1; i++) {
+      const u = path[i];
+      const v = path[i + 1];
+      const nu = this.nodes.get(u);
+      if (!nu || !nu.txEnabled || !this.linkOk(u, v) || nu.cb.state === CB_STATE.OPEN) {
+        if (isHb) this.stats.hbDropped += 1;
+        else this.stats.customDropped += 1;
+        return false;
+      }
+      if (Math.random() < nu.errorRate) {
+        if (isHb) this.stats.hbDropped += 1;
+        else this.stats.customDropped += 1;
+        return false;
+      }
+    }
+
+    if (isHb) {
+      const delta = dst.lastHbRxMs ? Math.max(1, this.nowMs - dst.lastHbRxMs) : src.hbIntervalMs;
+      dst.phiMonitor.recordHeartbeat(delta);
+      dst.lastHbRxMs = this.nowMs;
+      this.stats.hbDelivered += 1;
+    } else {
+      this.stats.customDelivered += 1;
+    }
+
+    const pkt = this._emitPacket(pktType, srcId, dstId, srcId);
+    this._log(
+      "PKT",
+      srcId,
+      `[PKT @${this.nowMs}ms] #${pkt.seqNum} ${pktType} ${path.join("->")} payload='${payload}'`,
+      { path, payload }
+    );
+    return true;
+  }
+
+  stepClock(totalMs, dtMs = 100) {
+    const endMs = this.nowMs + totalMs;
+    while (this.nowMs < endMs) {
+      this.nowMs += dtMs;
+
+      for (const n of this.nodes.values()) {
+        if (!n.alive || !n.txEnabled || !n.uplinkParent) continue;
+        if (n.role === NODE_ROLE.PARENT && this.nowMs >= n.nextHbMs) {
+          this.sendPacket(n.nodeId, n.uplinkParent, "HB", `d=${n.depth}`);
+          const jitter = Math.floor(Math.random() * 101) - 50;
+          n.nextHbMs = this.nowMs + Math.max(100, n.hbIntervalMs + jitter);
+        }
+      }
+
+      for (const sched of this.schedules) {
+        if (this.nowMs >= sched.nextSendMs) {
+          this.sendPacket(sched.srcId, sched.dstId, sched.pktType, sched.payload);
+          sched.nextSendMs = this.nowMs + sched.intervalMs;
+        }
+      }
+
+      if (this.nowMs % 1000 === 0) {
+        this.handleFailuresAndRecover(Math.floor(this.nowMs / 1000));
+      }
+    }
+    return this.getSnapshot();
   }
 
   _log(type, nodeId, message, details = {}) {
@@ -272,29 +434,54 @@ export class DepthAwareRFIDNetwork {
     return anc;
   }
 
-  scoreCandidateParent(childId, candId) {
+  scoreCandidateParent(childId, candId, preferShallow = false) {
     const child = this.nodes.get(childId);
     const cand = this.nodes.get(candId);
     if (!child || !cand || !cand.alive) return null;
     if (cand.role !== NODE_ROLE.SOURCE && cand.role !== NODE_ROLE.PARENT) return null;
     if (cand.cb.state === CB_STATE.OPEN || cand.state === NODE_STATE.DEAD) return null;
+    if (cand.phiMonitor.lastStatus === "DEAD") return null;
+    if (cand.getEffectiveDelayPct() >= 70) return null;
     if (cand.depth >= MAX_DEPTH) return null;
     if (this.ancestors(candId).has(childId)) return null; // Loop prevention
+    // Prevent leaf children from flooding Source directly
+    if (cand.role === NODE_ROLE.SOURCE && child.role.startsWith("CHILD")) return null;
 
     if (!this.linkOk(candId, childId)) return null;
     if (child.role !== NODE_ROLE.CHILD_RX && !this.linkOk(childId, candId)) {
+      return null;
+    }
+    // Require stronger RSSI margin before jumping straight onto Source
+    if (cand.role === NODE_ROLE.SOURCE && cand.rfRssi[childId] < SOURCE_MIN_RSSI_DBM) {
       return null;
     }
 
     const loadRatio = this.activeChildLoad(candId);
     if (loadRatio >= LOAD_SHED_RATIO) return null;
 
+    // Derive effective PDR from current errorRate
+    const effectivePdr = Math.max(0.0, Math.min(1.0, 1.0 - cand.errorRate));
+    cand.pdr = effectivePdr;
+
     const rssi = cand.rfRssi[childId];
-    const linkQ = 0.6 * normalizeRssi(rssi) + 0.4 * (cand.pdr * 100.0);
+    const linkQ = 0.6 * normalizeRssi(rssi) + 0.4 * (effectivePdr * 100.0);
     const dBonus = depthBonus(cand.depth);
     const loadHead = (1.0 - loadRatio) * 100.0;
     const stability = Math.max(0.0, 100.0 - cand.flapCount * 20.0);
-    const score = 0.35 * linkQ + 0.3 * dBonus + 0.2 * loadHead + 0.15 * stability;
+    const delayPenalty = cand.getEffectiveDelayPct() * 0.25;
+
+    const depthWeight = preferShallow ? 0.35 : 0.25;
+    const linkWeight = preferShallow ? 0.35 : 0.40;
+    const loadWeight = preferShallow ? 0.15 : 0.20;
+    const stabWeight = 0.15;
+
+    const rawScore =
+      linkWeight * linkQ +
+      depthWeight * dBonus +
+      loadWeight * loadHead +
+      stabWeight * stability -
+      delayPenalty;
+    const score = Math.max(0.0, rawScore);
     return Math.round(score * 10) / 10;
   }
 
@@ -327,16 +514,16 @@ export class DepthAwareRFIDNetwork {
     for (const [nid, n] of this.nodes.entries()) {
       if (nid === nodeId || exclude.has(nid)) continue;
       if (n.role !== NODE_ROLE.SOURCE && n.role !== NODE_ROLE.PARENT) continue;
-      const sc = this.scoreCandidateParent(nodeId, nid);
+      const sc = this.scoreCandidateParent(nodeId, nid, preferShallow);
       if (sc !== null) {
-        const depthKey = preferShallow ? n.depth : 0;
-        candidates.push({ depthKey, sc, nid });
+        // Sort by HIGHEST S(p) first; break ties by shallower depth, then nodeId
+        candidates.push({ depth: n.depth, sc, nid });
       }
     }
     if (candidates.length === 0) return { bestId: null, score: 0.0 };
     candidates.sort((a, b) => {
-      if (a.depthKey !== b.depthKey) return a.depthKey - b.depthKey;
       if (a.sc !== b.sc) return b.sc - a.sc;
+      if (a.depth !== b.depth) return a.depth - b.depth;
       return a.nid.localeCompare(b.nid);
     });
     return { bestId: candidates[0].nid, score: candidates[0].sc };
@@ -345,8 +532,22 @@ export class DepthAwareRFIDNetwork {
   stepCircuitBreakers(tick) {
     for (const n of this.nodes.values()) {
       if (n.role === NODE_ROLE.PARENT && n.alive) {
+        n.pdr = Math.max(0.0, Math.min(1.0, 1.0 - n.errorRate));
+        if (n.errorRate >= 1.0) {
+          n.alive = false;
+          n.state = NODE_STATE.DEAD;
+          n.uplinkParent = null;
+          n.cb.state = CB_STATE.OPEN;
+          this._log(
+            "NODE_DEAD",
+            n.nodeId,
+            `[DISCONNECTED] ${n.nodeId} reached 100% error rate -> disconnected from mesh.`
+          );
+          continue;
+        }
+        const prev = n.cb.state;
         const st = n.cb.update(n.errorRate, tick);
-        if (st === CB_STATE.OPEN && n.state !== NODE_STATE.DEGRADED) {
+        if (st === CB_STATE.OPEN && prev !== CB_STATE.OPEN) {
           n.state = NODE_STATE.DEGRADED;
           this._emitPacket("PKT_LOAD_SHED_ALERT", n.nodeId, "BROADCAST", n.nodeId, [
             "FLAG_DEGRADED",
@@ -354,12 +555,22 @@ export class DepthAwareRFIDNetwork {
           this._log(
             "CB_OPEN",
             n.nodeId,
-            `[CB_OPEN] ${n.nodeId} error_rate=${Math.round(n.errorRate * 100)}% -> blocking new orphans.`,
-            { errorRate: n.errorRate }
+            `[CB_OPEN] ${n.nodeId} error_rate=${Math.round(n.errorRate * 100)}% -> PDR=${Math.round(n.pdr * 100)}%, blocking new orphans & triggering reroute.`,
+            { errorRate: n.errorRate, pdr: n.pdr }
           );
-        } else if (st === CB_STATE.CLOSED && n.state === NODE_STATE.DEGRADED) {
+        } else if (st === CB_STATE.HALF_OPEN && prev === CB_STATE.OPEN) {
+          this._log(
+            "CB_HALF_OPEN",
+            n.nodeId,
+            `[CB_HALF_OPEN] ${n.nodeId} probing recovery (error_rate=${Math.round(n.errorRate * 100)}%).`
+          );
+        } else if (st === CB_STATE.CLOSED && (prev === CB_STATE.OPEN || prev === CB_STATE.HALF_OPEN)) {
           n.state = NODE_STATE.NORMAL;
-          this._log("CB_CLOSED", n.nodeId, `[CB_CLOSED] ${n.nodeId} recovered to CLOSED.`);
+          this._log(
+            "CB_CLOSED",
+            n.nodeId,
+            `[CB_CLOSED] ${n.nodeId} recovered (error_rate=${Math.round(n.errorRate * 100)}%).`
+          );
         }
       }
     }
@@ -372,8 +583,11 @@ export class DepthAwareRFIDNetwork {
         n.phiMonitor.evaluate(18000);
         continue;
       }
-      if (n.errorRate > 0.25) {
-        n.phiMonitor.evaluate(4500);
+      const effDelay = n.getEffectiveDelayPct();
+      if (effDelay >= 70) {
+        n.phiMonitor.evaluate(5000);
+      } else if (effDelay > 30 || n.errorRate > 0.25) {
+        n.phiMonitor.evaluate(2095);
       } else {
         n.phiMonitor.recordHeartbeat(2000 + ((this.tick % 3) - 1) * 40);
         n.phiMonitor.evaluate(2020);
@@ -397,6 +611,78 @@ export class DepthAwareRFIDNetwork {
     }
   }
 
+  _applyDelayRerouting() {
+    for (const p of this.nodes.values()) {
+      if (p.role !== NODE_ROLE.PARENT || !p.alive) continue;
+      const delay = p.getEffectiveDelayPct();
+      if (delay <= 30) {
+        p._delayShedTier = 0;
+        continue;
+      }
+
+      const dependents = Array.from(this.nodes.values())
+        .filter((n) => n.alive && n.uplinkParent === p.nodeId)
+        .sort((a, b) => a.nodeId.localeCompare(b.nodeId));
+
+      if (dependents.length === 0) continue;
+
+      if (delay > 30 && delay < 70) {
+        if (p._delayShedTier >= 50) continue;
+        const rerouteCount = Math.ceil(dependents.length * 0.5);
+        let moved = 0;
+        for (const dep of dependents) {
+          if (moved >= rerouteCount) break;
+          const preferShallow = dep.role === NODE_ROLE.PARENT;
+          const { bestId, score } = this.pickBestParent(
+            dep.nodeId,
+            new Set([p.nodeId]),
+            preferShallow
+          );
+          if (bestId) {
+            dep.uplinkParent = bestId;
+            dep.depth = this.nodes.get(bestId).depth + 1;
+            dep.state = NODE_STATE.NORMAL;
+            dep.flapCount += 1;
+            moved += 1;
+            this._emitPacket("PKT_REPARENT_REQ", dep.nodeId, bestId);
+            this._log(
+              "CHILD_REPARENT",
+              dep.nodeId,
+              `[DELAY_REROUTE_50] ${p.nodeId} delay=${delay}% (>30%) -> rerouted ${dep.nodeId} to ${bestId} (d=${dep.depth}, S=${score}).`,
+              { delayedParent: p.nodeId, delayPct: delay, newParent: bestId, score }
+            );
+          }
+        }
+        p._delayShedTier = 50;
+      } else if (delay >= 70) {
+        let moved = 0;
+        for (const dep of dependents) {
+          const preferShallow = dep.role === NODE_ROLE.PARENT;
+          const { bestId, score } = this.pickBestParent(
+            dep.nodeId,
+            new Set([p.nodeId]),
+            preferShallow
+          );
+          if (bestId) {
+            dep.uplinkParent = bestId;
+            dep.depth = this.nodes.get(bestId).depth + 1;
+            dep.state = NODE_STATE.NORMAL;
+            dep.flapCount += 1;
+            moved += 1;
+            this._emitPacket("PKT_REPARENT_REQ", dep.nodeId, bestId);
+            this._log(
+              preferShallow ? "SHORTCUT_PROMOTE" : "CHILD_REPARENT",
+              dep.nodeId,
+              `[DELAY_REROUTE_100] ${p.nodeId} delay=${delay}% (>=70%) -> rerouted ${dep.nodeId} to ${bestId} (d=${dep.depth}, S=${score}).`,
+              { delayedParent: p.nodeId, delayPct: delay, newParent: bestId, score }
+            );
+          }
+        }
+        p._delayShedTier = 100;
+      }
+    }
+  }
+
   handleFailuresAndRecover(tick = null) {
     if (tick === null) {
       this.tick += 1;
@@ -407,6 +693,7 @@ export class DepthAwareRFIDNetwork {
 
     this._updatePhiMonitors();
     this.stepCircuitBreakers(tick);
+    this._applyDelayRerouting();
 
     // 1. Parent-tier handling (sorted shallowest first)
     const parents = Array.from(this.nodes.values())
@@ -428,10 +715,17 @@ export class DepthAwareRFIDNetwork {
       if (!p.uplinkParent) continue;
       const up = this.nodes.get(p.uplinkParent);
 
-      // Case A: Uplink node is DEAD -> shortcut promotion first (lowest depth!)
-      if (!up || !up.alive || up.state === NODE_STATE.DEAD) {
+      // Case A: Uplink node is DEAD, Phi DEAD, or Circuit Breaker OPEN -> reroute via S(p)
+      if (
+        !up ||
+        !up.alive ||
+        up.state === NODE_STATE.DEAD ||
+        up.phiMonitor.lastStatus === "DEAD" ||
+        up.cb.state === CB_STATE.OPEN
+      ) {
         const oldUp = p.uplinkParent;
         const oldDepth = p.depth;
+        const reason = up && up.cb.state === CB_STATE.OPEN ? "CB_OPEN" : "DEAD";
         const { bestId, score } = this.pickBestParent(
           p.nodeId,
           new Set([oldUp]),
@@ -447,8 +741,8 @@ export class DepthAwareRFIDNetwork {
           this._log(
             "SHORTCUT_PROMOTE",
             p.nodeId,
-            `[SHORTCUT_PROMOTE] ${p.nodeId} (subtree intact!) moved ${oldUp} (d=${oldDepth}) -> ${bestId} (d=${p.depth}, S=${score}).`,
-            { oldParent: oldUp, newParent: bestId, newDepth: p.depth, score }
+            `[PARENT_REROUTE:${reason}] ${p.nodeId} (subtree intact!) moved ${oldUp} (d=${oldDepth}) -> ${bestId} (d=${p.depth}, S=${score}).`,
+            { oldParent: oldUp, newParent: bestId, newDepth: p.depth, score, reason }
           );
         } else {
           p.state = NODE_STATE.ISOLATED_LOCAL;
@@ -508,6 +802,7 @@ export class DepthAwareRFIDNetwork {
         cur.alive &&
         cur.state !== NODE_STATE.DEAD &&
         cur.cb.state !== CB_STATE.OPEN &&
+        cur.phiMonitor.lastStatus !== "DEAD" &&
         this.linkOk(cur.nodeId, c.nodeId) &&
         (c.role === NODE_ROLE.CHILD_RX || this.linkOk(c.nodeId, cur.nodeId))
       ) {
@@ -557,7 +852,7 @@ export class DepthAwareRFIDNetwork {
       if (!bestId || bestId === n.uplinkParent) continue;
       const bestNode = this.nodes.get(bestId);
       if (bestNode.depth + 1 < n.depth) {
-        const curSc = this.scoreCandidateParent(n.nodeId, n.uplinkParent) ?? 0.0;
+        const curSc = this.scoreCandidateParent(n.nodeId, n.uplinkParent, true) ?? 0.0;
         if (score >= curSc + HYSTERESIS_MARGIN || bestNode.depth === 0) {
           const oldUp = n.uplinkParent;
           const oldD = n.depth;
@@ -646,6 +941,7 @@ export class DepthAwareRFIDNetwork {
         changed = false;
         for (const n of this.nodes.values()) {
           if (reached.has(n.nodeId) || !n.alive || !n.uplinkParent) continue;
+          if (n.cb.state === CB_STATE.OPEN) continue;
           if (
             reached.has(n.uplinkParent) &&
             this.linkOk(n.uplinkParent, n.nodeId)
@@ -766,9 +1062,13 @@ export class DepthAwareRFIDNetwork {
     return {
       name: this.name,
       tick: this.tick,
+      nowMs: this.nowMs,
+      stats: { ...this.stats },
+      schedules: this.schedules.map((s) => ({ ...s })),
       constants: {
         MAX_DEPTH,
         RSSI_MIN_DBM,
+        SOURCE_MIN_RSSI_DBM,
         HYSTERESIS_MARGIN,
         LOAD_SHED_RATIO,
       },

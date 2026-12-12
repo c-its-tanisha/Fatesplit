@@ -5,8 +5,10 @@
 
 export const MAX_DEPTH = 3;
 export const RSSI_MIN_DBM = -85.0;
+export const SOURCE_MIN_RSSI_DBM = -72.0;
 export const HYSTERESIS_MARGIN = 15.0;
 export const LOAD_SHED_RATIO = 0.85;
+export const DEFAULT_HB_INTERVAL_MS = 2000;
 export const MIN_RECOMMENDED_NODES = 10;
 
 export const NODE_ROLE = Object.freeze({

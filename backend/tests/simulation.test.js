@@ -128,6 +128,67 @@ test("Monitors: PhiAccrualMonitor, CircuitBreaker, auditTopology, claimBeats", (
   );
 });
 
+test("Scenario 5: Custom heartbeat pinging, custom scheduled packets & stepClock", () => {
+  const mesh = buildDefaultMeshNetwork();
+  mesh.setHeartbeatInterval("P_A", 1000);
+  mesh.setHeartbeatInterval("P_B", 2000);
+  mesh.scheduleCustomPacket("C_A1", "SRC", "DATA_RFID", "TAG:E2003412", 500);
+  mesh.scheduleCustomPacket("SRC", "C_A2_RX", "CUSTOM_CMD", "LED=GREEN", 1500);
+
+  const snap = mesh.stepClock(3000, 100);
+  assert.equal(snap.nowMs, 3000);
+  assert.ok(snap.stats.hbDelivered >= 3);
+  assert.ok(snap.stats.customDelivered >= 6);
+  assert.equal(snap.stats.customDropped, 0);
+
+  // Verify SOURCE_MIN_RSSI_DBM (-72 dBm) blocks P_B_SUB (-81 dBm) from attaching directly to SRC
+  assert.equal(mesh.scoreCandidateParent("P_B_SUB", "SRC"), null);
+  assert.ok(mesh.scoreCandidateParent("P_A_SUB", "SRC") !== null);
+});
+
+test("P_A >25% error reroutes P_A_SUB directly to SRC, and 100% error disconnects P_A", () => {
+  const mesh = buildDefaultMeshNetwork();
+  mesh.nodes.get("P_A").errorRate = 0.25;
+  mesh.handleFailuresAndRecover(1);
+
+  assert.equal(mesh.nodes.get("P_A").cb.state, "OPEN");
+  assert.equal(mesh.nodes.get("P_A_SUB").uplinkParent, "SRC");
+  assert.equal(mesh.nodes.get("P_A_SUB").depth, 1);
+  assert.notEqual(mesh.nodes.get("C_A1").uplinkParent, "P_A");
+  assert.notEqual(mesh.nodes.get("C_A2_RX").uplinkParent, "P_A");
+
+  mesh.nodes.get("P_A").errorRate = 1.0;
+  mesh.handleFailuresAndRecover(2);
+  assert.equal(mesh.nodes.get("P_A").alive, false);
+  assert.equal(mesh.nodes.get("P_A").state, "DEAD");
+  assert.equal(mesh.nodes.get("P_A").uplinkParent, null);
+});
+
+test("Delay thresholds: >30% reroutes 50% of traffic, >=70% and 100% reroute 100%", () => {
+  const mesh = buildDefaultMeshNetwork();
+  const pa = mesh.nodes.get("P_A");
+
+  // Initially P_A has 3 dependents: C_A1, C_A2_RX, P_A_SUB
+  assert.equal(mesh.directChildCount("P_A"), 3);
+
+  // At 35% delay (>30%, <70%): 50% (ceil(3*0.5) = 2) rerouted, 1 remains
+  pa.customDelayPct = 35;
+  mesh.handleFailuresAndRecover(1);
+  assert.equal(mesh.directChildCount("P_A"), 1);
+
+  // At 70% delay: 100% rerouted (0 remain on P_A)
+  pa.customDelayPct = 70;
+  mesh.handleFailuresAndRecover(2);
+  assert.equal(mesh.directChildCount("P_A"), 0);
+  assert.equal(mesh.nodes.get("P_A_SUB").uplinkParent, "SRC");
+
+  // Reset and test 100% delay directly: 100% rerouted
+  const mesh2 = buildDefaultMeshNetwork();
+  mesh2.nodes.get("P_A").customDelayPct = 100;
+  mesh2.handleFailuresAndRecover(1);
+  assert.equal(mesh2.directChildCount("P_A"), 0);
+});
+
 test("REST API & WebSocket server integration", async (t) => {
   const server = createSimulationServer();
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -175,7 +236,22 @@ test("REST API & WebSocket server integration", async (t) => {
   const addData = await addRes.json();
   assert.equal(addData.snapshot.metrics.totalNodes, 14);
 
-  // 5. Run scenario via API
+  // 5. Custom errorRate & delayPct via PATCH /api/nodes/:id causes model reaction
+  const customRes = await fetch(`${baseUrl}/api/nodes/P_A`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ errorRate: 0.45, delayPct: 80 }),
+  });
+  assert.equal(customRes.status, 200);
+  const customData = await customRes.json();
+  const paCustom = customData.nodes.find((n) => n.nodeId === "P_A");
+  const subAfterDelay = customData.nodes.find((n) => n.nodeId === "P_A_SUB");
+  assert.equal(paCustom.delayPct, 80);
+  assert.equal(paCustom.phi.status, "DEAD");
+  assert.equal(subAfterDelay.uplinkParent, "SRC");
+  assert.equal(subAfterDelay.depth, 1);
+
+  // 6. Run scenario via API
   const scenRes = await fetch(`${baseUrl}/api/scenarios/s2_shortcut_promote/run`, {
     method: "POST",
   });

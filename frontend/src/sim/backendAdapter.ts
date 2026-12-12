@@ -19,6 +19,7 @@ export type BackendCommand =
   | { action: 'run_scenario'; scenario: ScenarioId }
   | { action: 'toggle_node'; nodeId: string }
   | { action: 'toggle_degraded'; nodeId: string }
+  | { action: 'set_node_metrics'; nodeId: string; errorRate: number; delayPct: number | null }
   | { action: 'toggle_link'; a: string; b: string };
 
 interface BackendNodeRaw {
@@ -34,6 +35,7 @@ interface BackendNodeRaw {
   state: string;
   errorRate: number;
   delayPct?: number;
+  customDelayPct?: number | null;
   flapCount: number;
   pdr: number;
   cb?: {
@@ -162,6 +164,7 @@ function normalizeSnapshot(raw: BackendSnapshotData): MeshSnapshot {
                 Math.round((n.errorRate ?? 0) * 40)
             )
           : 100),
+      customDelayPct: n.customDelayPct ?? null,
       flapCount: n.flapCount ?? 0,
       pdr: n.pdr ?? 1,
       phiValue: n.phi?.phi ?? 0.42,
@@ -323,6 +326,12 @@ export class MeshBackendAdapter {
         return patch(`/api/nodes/${encodeURIComponent(cmd.nodeId)}`, {
           errorRate: nextErr,
           pdr: nextErr > 0.2 ? 0.6 : 1.0,
+        });
+      }
+      case 'set_node_metrics': {
+        return patch(`/api/nodes/${encodeURIComponent(cmd.nodeId)}`, {
+          errorRate: cmd.errorRate,
+          delayPct: cmd.delayPct,
         });
       }
       case 'toggle_link': {

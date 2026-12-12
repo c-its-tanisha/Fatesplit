@@ -52,6 +52,7 @@ export interface MeshNode {
   state: NodeState;
   errorRate: number;
   delayPct?: number;
+  customDelayPct?: number | null;
   flapCount: number;
   pdr: number;
   phiValue: number;

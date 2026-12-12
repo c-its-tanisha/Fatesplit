@@ -146,8 +146,8 @@ export function buildDefaultMeshNetwork() {
   net.connectRf("SRC", "P_A", -60);
   net.connectRf("SRC", "P_B", -62);
   net.connectRf("SRC", "P_C", -65);
-  net.connectRf("SRC", "P_A_SUB", -78); // Direct shortcut path to Source!
-  net.connectRf("SRC", "P_B_SUB", -81); // Weaker direct shortcut path to Source
+  net.connectRf("SRC", "P_A_SUB", -70); // Direct shortcut path to Source (passes SOURCE_MIN_RSSI_DBM = -72)
+  net.connectRf("SRC", "P_B_SUB", -81); // Weak direct link (rejected by SOURCE_MIN_RSSI_DBM)
 
   net.connectRf("P_A", "P_B", -64);
   net.connectRf("P_B", "P_C", -66);

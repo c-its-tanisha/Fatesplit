@@ -84,6 +84,9 @@ export const App: React.FC = () => {
       case 'toggle_degraded':
         next = eng.toggleNodeDegraded(cmd.nodeId);
         break;
+      case 'set_node_metrics':
+        next = eng.setNodeMetrics(cmd.nodeId, cmd.errorRate, cmd.delayPct);
+        break;
       case 'toggle_link':
         next = eng.toggleLinkBroken(cmd.a, cmd.b);
         break;
@@ -337,6 +340,9 @@ export const App: React.FC = () => {
         wireFrame={wireFrame}
         onToggleAlive={(nodeId) => dispatchCommand({ action: 'toggle_node', nodeId })}
         onToggleDegraded={(nodeId) => dispatchCommand({ action: 'toggle_degraded', nodeId })}
+        onUpdateMetrics={(nodeId, errorRate, delayPct) =>
+          dispatchCommand({ action: 'set_node_metrics', nodeId, errorRate, delayPct })
+        }
         onToggleUplink={(a, b) => dispatchCommand({ action: 'toggle_link', a, b })}
       />
 

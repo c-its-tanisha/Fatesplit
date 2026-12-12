@@ -574,7 +574,13 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                 packetMode = 'uplink';
               }
 
-              if (childNode.state === 'BRIDGED' || childNode.state === 'ISOLATED_LOCAL') {
+              if (childNode.cb.state === 'OPEN') {
+                stroke = 'var(--fault)';
+                strokeWidth = 1.8;
+                dash = '5 4';
+                baseOpacity = 0.95;
+                animatePacket = false;
+              } else if (childNode.state === 'BRIDGED' || childNode.state === 'ISOLATED_LOCAL') {
                 stroke = 'var(--warn)';
                 strokeWidth = 2;
                 dash = '5 4';

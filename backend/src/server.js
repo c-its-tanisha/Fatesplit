@@ -135,6 +135,60 @@ export function createSimulationServer() {
         return sendJson(res, 200, { autoRunning: autoTimer !== null, ...snapshot });
       }
 
+      // Advance simulation clock in milliseconds (Scenario 5: custom HB & packet streams)
+      if (req.method === "POST" && pathname === "/api/simulation/clock") {
+        const body = await readJsonBody(req);
+        const totalMs = Math.max(100, Math.min(30000, Number(body.totalMs) || 1000));
+        const dtMs = Math.max(50, Math.min(1000, Number(body.dtMs) || 100));
+        network.stepClock(totalMs, dtMs);
+        const snapshot = broadcastState();
+        return sendJson(res, 200, { autoRunning: autoTimer !== null, ...snapshot });
+      }
+
+      // Set custom heartbeat interval for a node
+      const hbMatch = pathname.match(/^\/api\/nodes\/([^/]+)\/heartbeat$/);
+      if (req.method === "POST" && hbMatch) {
+        const nodeId = decodeURIComponent(hbMatch[1]);
+        const body = await readJsonBody(req);
+        const node = network.setHeartbeatInterval(nodeId, Number(body.intervalMs) || 2000);
+        if (!node) return sendJson(res, 404, { error: `Unknown node: ${nodeId}` });
+        const snapshot = broadcastState();
+        return sendJson(res, 200, { node: node.toJSON(network), ...snapshot });
+      }
+
+      // Schedule periodic custom packet stream
+      if (req.method === "POST" && pathname === "/api/packets/schedule") {
+        const body = await readJsonBody(req);
+        if (!body.srcId || !body.dstId) {
+          return sendJson(res, 400, { error: "srcId and dstId are required" });
+        }
+        const sched = network.scheduleCustomPacket(
+          body.srcId,
+          body.dstId,
+          body.pktType || "DATA_RFID",
+          body.payload || "",
+          Number(body.intervalMs) || 1000
+        );
+        const snapshot = broadcastState();
+        return sendJson(res, 201, { schedule: sched, ...snapshot });
+      }
+
+      // Send a single custom packet immediately
+      if (req.method === "POST" && pathname === "/api/packets/send") {
+        const body = await readJsonBody(req);
+        if (!body.srcId || !body.dstId) {
+          return sendJson(res, 400, { error: "srcId and dstId are required" });
+        }
+        const delivered = network.sendPacket(
+          body.srcId,
+          body.dstId,
+          body.pktType || "CUSTOM_CMD",
+          body.payload || ""
+        );
+        const snapshot = broadcastState();
+        return sendJson(res, 200, { delivered, ...snapshot });
+      }
+
       // Auto-tick control
       if (req.method === "POST" && pathname === "/api/simulation/auto") {
         const body = await readJsonBody(req);
@@ -254,6 +308,18 @@ export function createSimulationServer() {
           }
           if (typeof body.errorRate === "number") {
             node.errorRate = Math.max(0, Math.min(1, body.errorRate));
+            if (typeof body.pdr !== "number") {
+              node.pdr = Math.max(0.05, Math.round((1 - node.errorRate) * 100) / 100);
+            }
+            if (node.errorRate <= 0.2 && node.cb.state !== "CLOSED") {
+              node.cb.state = "CLOSED";
+              if (node.state === "DEGRADED") node.state = "NORMAL";
+            }
+          }
+          if (body.delayPct === null) {
+            node.customDelayPct = null;
+          } else if (typeof body.delayPct === "number") {
+            node.customDelayPct = Math.max(0, Math.min(100, Math.round(body.delayPct)));
           }
           if (typeof body.pdr === "number") {
             node.pdr = Math.max(0, Math.min(1, body.pdr));

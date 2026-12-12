@@ -232,6 +232,15 @@ export class DepthAwareRFIDEngine {
     }
     if (cand.state === 'DEAD') return fail('NODE_DEAD');
     if (cand.cb.state === 'OPEN') return fail('CB_OPEN');
+    const candDelay =
+      cand.delayPct ??
+      Math.min(
+        100,
+        cand.depth * 12 +
+          (cand.state === 'BRIDGED' ? 15 : 0) +
+          Math.round(cand.errorRate * 40)
+      );
+    if (candDelay >= 70) return fail(`DELAY>=70% (${candDelay}%)`);
     if (cand.depth >= MAX_DEPTH) return fail(`DEPTH>=${MAX_DEPTH}`);
     if (this.ancestors(candId).has(childId)) return fail('LOOP_DETECTED');
 
@@ -252,8 +261,12 @@ export class DepthAwareRFIDEngine {
     const dBonus = depthBonus(cand.depth);
     const loadHeadroom = Math.max(0, (1.0 - loadRatio) * 100.0);
     const stability = Math.max(0.0, 100.0 - cand.flapCount * 20.0);
-    const score =
-      Math.round((0.35 * linkQ + 0.30 * dBonus + 0.20 * loadHeadroom + 0.15 * stability) * 10) / 10;
+    const score = Math.max(
+      0,
+      Math.round(
+        (0.35 * linkQ + 0.30 * dBonus + 0.20 * loadHeadroom + 0.15 * stability - candDelay * 0.25) * 10
+      ) / 10
+    );
 
     return {
       candId,
@@ -324,6 +337,19 @@ export class DepthAwareRFIDEngine {
   private stepCircuitBreakers(tick: number): void {
     for (const n of Object.values(this.nodes)) {
       if (n.role !== 'PARENT' || !n.alive) continue;
+      n.pdr = Math.max(0, Math.min(1, 1 - n.errorRate));
+      if (n.errorRate >= 1.0) {
+        n.alive = false;
+        n.state = 'DEAD';
+        n.uplinkParent = null;
+        n.cb.state = 'OPEN';
+        n.phiValue = 9.0;
+        n.phiStatus = 'DEAD';
+        this.logs.push(
+          makeLog(tick, 'FAULT_INJECT', `${n.nodeId} reached 100% error -> disconnected from mesh.`, 'crit')
+        );
+        continue;
+      }
       const cb = n.cb;
       if (cb.state === 'CLOSED' && n.errorRate > cb.errorThreshold) {
         cb.state = 'OPEN';
@@ -352,10 +378,80 @@ export class DepthAwareRFIDEngine {
     }
   }
 
+  private delayShedTier: Record<string, number> = {};
+
+  private applyDelayRerouting(tick: number): void {
+    for (const p of Object.values(this.nodes)) {
+      if (p.role !== 'PARENT' || !p.alive) continue;
+      const delay =
+        p.delayPct ??
+        Math.min(
+          100,
+          p.depth * 12 + (p.state === 'BRIDGED' ? 15 : 0) + Math.round(p.errorRate * 40)
+        );
+      if (delay <= 30) {
+        this.delayShedTier[p.nodeId] = 0;
+        continue;
+      }
+      const dependents = Object.values(this.nodes)
+        .filter((n) => n.alive && n.uplinkParent === p.nodeId)
+        .sort((a, b) => a.nodeId.localeCompare(b.nodeId));
+      if (dependents.length === 0) continue;
+
+      if (delay > 30 && delay < 70) {
+        if ((this.delayShedTier[p.nodeId] ?? 0) >= 50) continue;
+        const rerouteCount = Math.ceil(dependents.length * 0.5);
+        let moved = 0;
+        for (const dep of dependents) {
+          if (moved >= rerouteCount) break;
+          const preferShallow = dep.role === 'PARENT';
+          const { bestId, score } = this.pickBestParent(dep.nodeId, new Set([p.nodeId]), preferShallow);
+          if (bestId) {
+            dep.uplinkParent = bestId;
+            dep.depth = this.nodes[bestId].depth + 1;
+            dep.state = 'NORMAL';
+            dep.flapCount += 1;
+            moved += 1;
+            this.logs.push(
+              makeLog(
+                tick,
+                'CHILD_REPARENT',
+                `${p.nodeId} delay=${delay}% (>30%) -> rerouted 50% traffic: ${dep.nodeId} -> ${bestId} (d=${dep.depth}, S=${score}).`,
+                'warn'
+              )
+            );
+          }
+        }
+        this.delayShedTier[p.nodeId] = 50;
+      } else if (delay >= 70) {
+        for (const dep of dependents) {
+          const preferShallow = dep.role === 'PARENT';
+          const { bestId, score } = this.pickBestParent(dep.nodeId, new Set([p.nodeId]), preferShallow);
+          if (bestId) {
+            dep.uplinkParent = bestId;
+            dep.depth = this.nodes[bestId].depth + 1;
+            dep.state = 'NORMAL';
+            dep.flapCount += 1;
+            this.logs.push(
+              makeLog(
+                tick,
+                preferShallow ? 'SHORTCUT_PROMOTE' : 'CHILD_REPARENT',
+                `${p.nodeId} delay=${delay}% (>=70%) -> rerouted 100% traffic: ${dep.nodeId} -> ${bestId} (d=${dep.depth}, S=${score}).`,
+                'ok'
+              )
+            );
+          }
+        }
+        this.delayShedTier[p.nodeId] = 100;
+      }
+    }
+  }
+
   public stepTick(): MeshSnapshot {
     this.tick += 1;
     const t = this.tick;
     this.stepCircuitBreakers(t);
+    this.applyDelayRerouting(t);
 
     // Advance sequence numbers on alive nodes
     for (const n of Object.values(this.nodes)) {
@@ -388,8 +484,8 @@ export class DepthAwareRFIDEngine {
       if (!p.uplinkParent) continue;
       const up = this.nodes[p.uplinkParent];
 
-      // Case A: Uplink node DEAD -> Shortcut promotion first
-      if (!up || !up.alive || up.state === 'DEAD') {
+      // Case A: Uplink node DEAD, Phi DEAD, or Circuit Breaker OPEN -> Shortcut promotion first
+      if (!up || !up.alive || up.state === 'DEAD' || up.phiStatus === 'DEAD' || up.cb.state === 'OPEN') {
         const oldUp = p.uplinkParent;
         const oldDepth = p.depth;
         const { bestId, score } = this.pickBestParent(p.nodeId, new Set([oldUp]), true);
@@ -601,6 +697,55 @@ export class DepthAwareRFIDEngine {
       n.phiStatus = 'HEALTHY';
       this.logs.push(makeLog(this.tick, 'FAULT_INJECT', `Cleared errors on ${nodeId} -> CB CLOSED.`, 'ok'));
     }
+    return this.stepTick();
+  }
+
+  public setNodeMetrics(
+    nodeId: string,
+    errorRate: number,
+    delayPct: number | null
+  ): MeshSnapshot {
+    const n = this.nodes[nodeId];
+    if (!n || !n.alive) return this.getSnapshot();
+    n.errorRate = Math.max(0, Math.min(1, errorRate));
+    n.pdr = Math.max(0.05, Math.round((1 - n.errorRate) * 100) / 100);
+    n.customDelayPct =
+      delayPct === null ? null : Math.max(0, Math.min(100, Math.round(delayPct)));
+    const effDelay =
+      n.customDelayPct ??
+      Math.min(
+        100,
+        n.depth * 12 +
+          (n.state === 'BRIDGED' ? 15 : 0) +
+          Math.round(n.errorRate * 40)
+      );
+    n.delayPct = effDelay;
+
+    if (effDelay >= 75) {
+      n.phiValue = 8.4;
+      n.phiStatus = 'DEAD';
+      if (n.role === 'PARENT') n.cb.state = 'OPEN';
+    } else if (effDelay >= 45 || n.errorRate > 0.25) {
+      n.phiValue = 4.5;
+      n.phiStatus = 'DEGRADED';
+    } else {
+      n.phiValue = 0.42;
+      n.phiStatus = 'HEALTHY';
+    }
+
+    if (n.errorRate <= 0.2 && effDelay < 75 && n.cb.state !== 'CLOSED') {
+      n.cb.state = 'CLOSED';
+      if (n.state === 'DEGRADED') n.state = 'NORMAL';
+    }
+
+    this.logs.push(
+      makeLog(
+        this.tick + 1,
+        'FAULT_INJECT',
+        `Updated ${nodeId}: Err=${Math.round(n.errorRate * 100)}%, Delay=${effDelay}%.`,
+        n.errorRate > 0.2 || effDelay >= 45 ? 'warn' : 'info'
+      )
+    );
     return this.stepTick();
   }
 

@@ -8,6 +8,7 @@ interface InspectorPanelProps {
   wireFrame: WireFramePreview | null;
   onToggleAlive: (nodeId: string) => void;
   onToggleDegraded: (nodeId: string) => void;
+  onUpdateMetrics: (nodeId: string, errorRate: number, delayPct: number | null) => void;
   onToggleUplink: (a: string, b: string) => void;
 }
 
@@ -25,6 +26,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   wireFrame,
   onToggleAlive,
   onToggleDegraded,
+  onUpdateMetrics,
   onToggleUplink,
 }) => {
   if (!node) {
@@ -41,6 +43,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     );
   }
 
+  const errPct = node.alive ? Math.round(node.errorRate * 100) : 100;
+  const effDelayPct =
+    node.delayPct ??
+    (node.alive
+      ? Math.min(
+          100,
+          node.depth * 12 +
+            (node.state === 'BRIDGED' ? 15 : 0) +
+            Math.round(node.errorRate * 40)
+        )
+      : 100);
+  const isCustomDelay = node.customDelayPct !== null && node.customDelayPct !== undefined;
   const loadPct = Math.round(activeLoadRatio * 100);
   const loadColor =
     loadPct >= 85 ? 'var(--fault)' : loadPct >= 65 ? 'var(--warn)' : 'var(--ok)';
@@ -110,6 +124,96 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 Toggle {node.uplinkParent} ↔ {node.nodeId}
               </button>
             )}
+          </div>
+        )}
+
+        {node.alive && node.role !== 'SOURCE' && (
+          <div
+            style={{
+              marginTop: 10,
+              paddingTop: 8,
+              borderTop: '1px solid var(--border-hairline)',
+              display: 'grid',
+              gap: 8,
+            }}
+          >
+            <div>
+              <div
+                className="mono"
+                style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, marginBottom: 3 }}
+              >
+                <span style={{ color: 'var(--text-secondary)' }}>ERROR % (&gt;20% TRIPS CB)</span>
+                <span style={{ color: errPct > 20 ? 'var(--crimson)' : 'var(--emerald)' }}>
+                  {errPct}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={errPct}
+                onChange={(e) =>
+                  onUpdateMetrics(
+                    node.nodeId,
+                    Number(e.target.value) / 100,
+                    node.customDelayPct ?? null
+                  )
+                }
+                style={{ width: '100%', accentColor: 'var(--crimson)', cursor: 'pointer' }}
+              />
+            </div>
+
+            <div>
+              <div
+                className="mono"
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  fontSize: 10,
+                  marginBottom: 3,
+                }}
+              >
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  DELAY % {isCustomDelay ? '(CUSTOM)' : '(AUTO)'}
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span
+                    style={{
+                      color:
+                        effDelayPct >= 75
+                          ? 'var(--crimson)'
+                          : effDelayPct >= 45
+                          ? 'var(--amber)'
+                          : 'var(--cyan)',
+                    }}
+                  >
+                    {effDelayPct}%
+                  </span>
+                  {isCustomDelay && (
+                    <button
+                      className="ctrl-btn"
+                      style={{ padding: '1px 5px', fontSize: 9 }}
+                      onClick={() => onUpdateMetrics(node.nodeId, node.errorRate, null)}
+                    >
+                      Auto
+                    </button>
+                  )}
+                </div>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={effDelayPct}
+                onChange={(e) =>
+                  onUpdateMetrics(node.nodeId, node.errorRate, Number(e.target.value))
+                }
+                style={{ width: '100%', accentColor: 'var(--amber)', cursor: 'pointer' }}
+              />
+            </div>
           </div>
         )}
       </div>
