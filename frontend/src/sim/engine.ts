@@ -1,0 +1,854 @@
+import {
+  CandidateScore,
+  LogEntry,
+  LogTag,
+  MeshNode,
+  MeshSnapshot,
+  PacketType,
+  ScenarioId,
+  TopologyAudit,
+  WireFramePreview,
+} from '../types/mesh';
+
+export const MAX_DEPTH = 3;
+export const RSSI_MIN_DBM = -85.0;
+export const HYSTERESIS_MARGIN = 15.0;
+export const LOAD_SHED_RATIO = 0.85;
+
+export function depthBonus(depth: number): number {
+  const table: Record<number, number> = { 0: 100.0, 1: 80.0, 2: 55.0, 3: 30.0 };
+  return table[depth] ?? 10.0;
+}
+
+export function normalizeRssi(rssiDbm: number): number {
+  return Math.max(0.0, Math.min(100.0, (rssiDbm + 90.0) * 2.5));
+}
+
+function makeLog(
+  tick: number,
+  tag: LogTag,
+  message: string,
+  severity: LogEntry['severity'] = 'info'
+): LogEntry {
+  return {
+    id: `${tick}-${tag}-${Math.random().toString(36).slice(2, 7)}`,
+    tick,
+    tag,
+    message,
+    severity,
+  };
+}
+
+function createNode(
+  partial: Partial<MeshNode> & Pick<MeshNode, 'nodeId' | 'numericId' | 'role' | 'xHint'>
+): MeshNode {
+  const isRxOnly = partial.role === 'CHILD_RX';
+  return {
+    uplinkParent: null,
+    depth: 0,
+    alive: true,
+    txEnabled: !isRxOnly,
+    epoch: 1,
+    seqNum: 100,
+    maxChildren: 4,
+    rfRssi: {},
+    brokenLinks: [],
+    state: 'NORMAL',
+    errorRate: 0.0,
+    flapCount: 0,
+    pdr: 1.0,
+    phiValue: 0.42,
+    phiStatus: 'HEALTHY',
+    cb: {
+      state: 'CLOSED',
+      errorThreshold: 0.2,
+      cooldownTicks: 3,
+      openSince: 0,
+    },
+    localBufferCount: 0,
+    lastPacketType: isRxOnly ? 'PKT_BEACON_RX' : 'PKT_HB',
+    ...partial,
+  };
+}
+
+export class DepthAwareRFIDEngine {
+  public nodes: Record<string, MeshNode> = {};
+  public logs: LogEntry[] = [];
+  public tick = 0;
+
+  constructor() {
+    this.resetNominal();
+  }
+
+  public resetNominal(): MeshSnapshot {
+    this.nodes = {};
+    this.logs = [];
+    this.tick = 0;
+
+    // 13 General-Purpose Nodes (L0 -> L1 -> L2 -> L3)
+    const defs: Array<Partial<MeshNode> & Pick<MeshNode, 'nodeId' | 'numericId' | 'role' | 'xHint'>> = [
+      { nodeId: 'SRC', numericId: 0x0001, role: 'SOURCE', depth: 0, maxChildren: 6, xHint: 50, lastPacketType: 'PKT_TOPOLOGY_UPDATE' },
+      { nodeId: 'P_A', numericId: 0x0101, role: 'PARENT', uplinkParent: 'SRC', depth: 1, maxChildren: 4, xHint: 22 },
+      { nodeId: 'P_B', numericId: 0x0102, role: 'PARENT', uplinkParent: 'SRC', depth: 1, maxChildren: 4, xHint: 52 },
+      { nodeId: 'P_C', numericId: 0x0103, role: 'PARENT', uplinkParent: 'SRC', depth: 1, maxChildren: 4, xHint: 82 },
+
+      { nodeId: 'P_A_SUB', numericId: 0x0201, role: 'PARENT', uplinkParent: 'P_A', depth: 2, maxChildren: 4, xHint: 20 },
+      { nodeId: 'C_A1', numericId: 0x0301, role: 'CHILD_BIDIR', uplinkParent: 'P_A', depth: 2, xHint: 35, lastPacketType: 'PKT_DATA_RFID' },
+      { nodeId: 'C_A2_RX', numericId: 0x0302, role: 'CHILD_RX', uplinkParent: 'P_A', depth: 2, xHint: 5, lastPacketType: 'PKT_BEACON_RX' },
+
+      { nodeId: 'P_B_SUB', numericId: 0x0202, role: 'PARENT', uplinkParent: 'P_B', depth: 2, maxChildren: 4, xHint: 49 },
+      { nodeId: 'C_B1', numericId: 0x0303, role: 'CHILD_BIDIR', uplinkParent: 'P_B', depth: 2, xHint: 64, lastPacketType: 'PKT_DATA_RFID' },
+      { nodeId: 'C_B2_RX', numericId: 0x0304, role: 'CHILD_RX', uplinkParent: 'P_B', depth: 2, xHint: 79, lastPacketType: 'PKT_BEACON_RX' },
+
+      { nodeId: 'C_C1', numericId: 0x0305, role: 'CHILD_BIDIR', uplinkParent: 'P_C', depth: 2, xHint: 94, lastPacketType: 'PKT_DATA_RFID' },
+
+      { nodeId: 'C_SUB1', numericId: 0x0401, role: 'CHILD_BIDIR', uplinkParent: 'P_A_SUB', depth: 3, xHint: 14, lastPacketType: 'PKT_DATA_RFID' },
+      { nodeId: 'C_SUB2_RX', numericId: 0x0402, role: 'CHILD_RX', uplinkParent: 'P_A_SUB', depth: 3, xHint: 30, lastPacketType: 'PKT_BEACON_RX' },
+    ];
+
+    for (const d of defs) {
+      this.nodes[d.nodeId] = createNode(d);
+    }
+
+    // Backbone RF links
+    this.connectRf('SRC', 'P_A', -60);
+    this.connectRf('SRC', 'P_B', -62);
+    this.connectRf('SRC', 'P_C', -65);
+    this.connectRf('SRC', 'P_A_SUB', -78); // Direct shortcut path to Source!
+    this.connectRf('SRC', 'P_B_SUB', -79); // Direct shortcut path to Source!
+    this.connectRf('P_A', 'P_B', -64);
+    this.connectRf('P_B', 'P_C', -66);
+    this.connectRf('P_A', 'P_A_SUB', -58);
+    this.connectRf('P_B', 'P_A_SUB', -70);
+    this.connectRf('P_B', 'P_B_SUB', -57);
+    this.connectRf('P_C', 'P_B_SUB', -69);
+
+    // Children RF links (varied RSSI to exercise S(p) scoring)
+    this.connectRf('P_A', 'C_A1', -58, true);
+    this.connectRf('P_B', 'C_A1', -68, true);
+    this.connectRf('P_C', 'C_A1', -60, true);
+
+    this.connectRf('P_A', 'C_A2_RX', -55, false);
+    this.connectRf('P_B', 'C_A2_RX', -66, false);
+    this.connectRf('P_C', 'C_A2_RX', -79, false);
+
+    this.connectRf('P_B', 'C_B1', -56, true);
+    this.connectRf('P_C', 'C_B1', -63, true);
+    this.connectRf('P_A', 'C_B1', -72, true);
+
+    this.connectRf('P_B', 'C_B2_RX', -59, false);
+    this.connectRf('P_C', 'C_B2_RX', -64, false);
+
+    this.connectRf('P_C', 'C_C1', -54, true);
+    this.connectRf('P_B', 'C_C1', -68, true);
+    this.connectRf('P_B_SUB', 'C_C1', -71, true);
+
+    this.connectRf('P_A_SUB', 'C_SUB1', -52, true);
+    this.connectRf('P_B_SUB', 'C_SUB1', -74, true);
+    this.connectRf('P_A_SUB', 'C_SUB2_RX', -54, false);
+    this.connectRf('P_B_SUB', 'C_SUB2_RX', -76, false);
+
+    this.logs.push(
+      makeLog(0, 'SYSTEM', 'Initialized 13-node depth-aware RF mesh (L0..L3, max depth=3).', 'ok')
+    );
+
+    return this.getSnapshot();
+  }
+
+  public connectRf(a: string, b: string, rssiDbm = -65, bidirectional = true): void {
+    if (this.nodes[a]) this.nodes[a].rfRssi[b] = rssiDbm;
+    if (bidirectional && this.nodes[b]) this.nodes[b].rfRssi[a] = rssiDbm;
+  }
+
+  public breakLink(a: string, b: string, bidirectional = true): void {
+    const na = this.nodes[a];
+    const nb = this.nodes[b];
+    if (na && !na.brokenLinks.includes(b)) na.brokenLinks.push(b);
+    if (bidirectional && nb && !nb.brokenLinks.includes(a)) nb.brokenLinks.push(a);
+  }
+
+  public healLink(a: string, b: string): void {
+    const na = this.nodes[a];
+    const nb = this.nodes[b];
+    if (na) na.brokenLinks = na.brokenLinks.filter((x) => x !== b);
+    if (nb) nb.brokenLinks = nb.brokenLinks.filter((x) => x !== a);
+  }
+
+  public isLinkBroken(a: string, b: string): boolean {
+    const na = this.nodes[a];
+    const nb = this.nodes[b];
+    return Boolean(na?.brokenLinks.includes(b) || nb?.brokenLinks.includes(a));
+  }
+
+  public linkOk(a: string, b: string): boolean {
+    const na = this.nodes[a];
+    const nb = this.nodes[b];
+    if (!na || !nb || !na.alive || !nb.alive) return false;
+    if (na.rfRssi[b] === undefined || na.brokenLinks.includes(b)) return false;
+    return na.rfRssi[b] > RSSI_MIN_DBM;
+  }
+
+  public activeChildLoad(parentId: string): number {
+    const p = this.nodes[parentId];
+    if (!p) return 1.0;
+    const count = Object.values(this.nodes).filter(
+      (n) => n.alive && n.uplinkParent === parentId
+    ).length;
+    return count / Math.max(p.maxChildren, 1);
+  }
+
+  public ancestors(nodeId: string): Set<string> {
+    const anc = new Set<string>();
+    let cur = this.nodes[nodeId]?.uplinkParent ?? null;
+    while (cur && !anc.has(cur)) {
+      anc.add(cur);
+      cur = this.nodes[cur]?.uplinkParent ?? null;
+    }
+    return anc;
+  }
+
+  public evaluateCandidate(childId: string, candId: string): CandidateScore {
+    const child = this.nodes[childId];
+    const cand = this.nodes[candId];
+    const isCurrent = child?.uplinkParent === candId;
+
+    const fail = (reason: string, rssiDbm = -99): CandidateScore => ({
+      candId,
+      candDepth: cand?.depth ?? 99,
+      eligible: false,
+      rejectReason: reason,
+      score: 0,
+      linkQ: 0,
+      depthBonus: cand ? depthBonus(cand.depth) : 0,
+      loadHeadroom: 0,
+      stability: 0,
+      rssiDbm,
+      isCurrent,
+      beatsHysteresis: false,
+    });
+
+    if (!child || !cand || !cand.alive || (cand.role !== 'SOURCE' && cand.role !== 'PARENT')) {
+      return fail('NOT_ELIGIBLE');
+    }
+    if (cand.state === 'DEAD') return fail('NODE_DEAD');
+    if (cand.cb.state === 'OPEN') return fail('CB_OPEN');
+    if (cand.depth >= MAX_DEPTH) return fail(`DEPTH>=${MAX_DEPTH}`);
+    if (this.ancestors(candId).has(childId)) return fail('LOOP_DETECTED');
+
+    const rssi = cand.rfRssi[childId] ?? -99;
+    if (!this.linkOk(candId, childId)) {
+      return fail(cand.brokenLinks.includes(childId) ? 'LINK_BROKEN' : 'RSSI<=-85', rssi);
+    }
+    if (child.role !== 'CHILD_RX' && !this.linkOk(childId, candId)) {
+      return fail('UPLINK_BROKEN', rssi);
+    }
+
+    const loadRatio = this.activeChildLoad(candId);
+    if (loadRatio >= LOAD_SHED_RATIO && !isCurrent) {
+      return fail(`LOAD>=85% (${Math.round(loadRatio * 100)}%)`, rssi);
+    }
+
+    const linkQ = 0.6 * normalizeRssi(rssi) + 0.4 * (cand.pdr * 100.0);
+    const dBonus = depthBonus(cand.depth);
+    const loadHeadroom = Math.max(0, (1.0 - loadRatio) * 100.0);
+    const stability = Math.max(0.0, 100.0 - cand.flapCount * 20.0);
+    const score =
+      Math.round((0.35 * linkQ + 0.30 * dBonus + 0.20 * loadHeadroom + 0.15 * stability) * 10) / 10;
+
+    return {
+      candId,
+      candDepth: cand.depth,
+      eligible: true,
+      score,
+      linkQ: Math.round(linkQ * 10) / 10,
+      depthBonus: dBonus,
+      loadHeadroom: Math.round(loadHeadroom * 10) / 10,
+      stability: Math.round(stability * 10) / 10,
+      rssiDbm: rssi,
+      isCurrent,
+      beatsHysteresis: false,
+    };
+  }
+
+  public explainCandidates(nodeId: string): CandidateScore[] {
+    const node = this.nodes[nodeId];
+    if (!node || node.role === 'SOURCE') return [];
+
+    const list: CandidateScore[] = [];
+    for (const cand of Object.values(this.nodes)) {
+      if (cand.nodeId === nodeId) continue;
+      if (cand.role !== 'SOURCE' && cand.role !== 'PARENT') continue;
+      if (cand.rfRssi[nodeId] === undefined && node.rfRssi[cand.nodeId] === undefined) continue;
+      list.push(this.evaluateCandidate(nodeId, cand.nodeId));
+    }
+
+    const curScore = list.find((c) => c.isCurrent && c.eligible)?.score ?? 0;
+    for (const item of list) {
+      item.beatsHysteresis = item.eligible && !item.isCurrent && item.score >= curScore + HYSTERESIS_MARGIN;
+    }
+
+    return list.sort((a, b) => {
+      if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+      if (a.candDepth !== b.candDepth) return a.candDepth - b.candDepth;
+      return b.score - a.score;
+    });
+  }
+
+  public pickBestParent(
+    nodeId: string,
+    exclude: Set<string> = new Set(),
+    preferShallow = false
+  ): { bestId: string | null; score: number } {
+    const cands: Array<{ depthKey: number; score: number; id: string }> = [];
+    for (const [nid, n] of Object.entries(this.nodes)) {
+      if (nid === nodeId || exclude.has(nid)) continue;
+      if (n.role !== 'SOURCE' && n.role !== 'PARENT') continue;
+      const res = this.evaluateCandidate(nodeId, nid);
+      if (res.eligible) {
+        cands.push({
+          depthKey: preferShallow ? n.depth : 0,
+          score: res.score,
+          id: nid,
+        });
+      }
+    }
+    if (cands.length === 0) return { bestId: null, score: 0 };
+    cands.sort((a, b) => {
+      if (a.depthKey !== b.depthKey) return a.depthKey - b.depthKey;
+      if (b.score !== a.score) return b.score - a.score;
+      return a.id.localeCompare(b.id);
+    });
+    return { bestId: cands[0].id, score: cands[0].score };
+  }
+
+  private stepCircuitBreakers(tick: number): void {
+    for (const n of Object.values(this.nodes)) {
+      if (n.role !== 'PARENT' || !n.alive) continue;
+      const cb = n.cb;
+      if (cb.state === 'CLOSED' && n.errorRate > cb.errorThreshold) {
+        cb.state = 'OPEN';
+        cb.openSince = tick;
+      } else if (cb.state === 'OPEN' && tick - cb.openSince >= cb.cooldownTicks) {
+        cb.state = 'HALF_OPEN';
+      } else if (cb.state === 'HALF_OPEN') {
+        cb.state = n.errorRate <= cb.errorThreshold ? 'CLOSED' : 'OPEN';
+        if (cb.state === 'OPEN') cb.openSince = tick;
+      }
+
+      if (cb.state === 'OPEN' && n.state !== 'DEGRADED') {
+        n.state = 'DEGRADED';
+        n.phiValue = 4.65;
+        n.phiStatus = 'DEGRADED';
+        n.lastPacketType = 'PKT_LOAD_SHED_ALERT';
+        this.logs.push(
+          makeLog(
+            tick,
+            'CB_OPEN',
+            `${n.nodeId} error_rate=${Math.round(n.errorRate * 100)}% -> Circuit Breaker OPEN, blocking new orphans.`,
+            'warn'
+          )
+        );
+      }
+    }
+  }
+
+  public stepTick(): MeshSnapshot {
+    this.tick += 1;
+    const t = this.tick;
+    this.stepCircuitBreakers(t);
+
+    // Advance sequence numbers on alive nodes
+    for (const n of Object.values(this.nodes)) {
+      if (n.alive) n.seqNum = (n.seqNum + 1) & 0xffff;
+    }
+
+    // 1. Parent-tier handling
+    const parents = Object.values(this.nodes)
+      .filter((n) => n.role === 'PARENT' && n.alive)
+      .sort((a, b) => a.depth - b.depth);
+
+    for (const p of parents) {
+      if (p.state === 'REBOOTED') {
+        p.epoch += 1;
+        p.state = 'NORMAL';
+        p.phiValue = 0.38;
+        p.phiStatus = 'HEALTHY';
+        p.lastPacketType = 'PKT_FENCE_DEMOTE';
+        this.logs.push(
+          makeLog(
+            t,
+            'FENCE',
+            `${p.nodeId} rebooted -> BOOT_SYNC epoch=${p.epoch} fenced; rejoins cleanly without stealing adopted children.`,
+            'info'
+          )
+        );
+        continue;
+      }
+
+      if (!p.uplinkParent) continue;
+      const up = this.nodes[p.uplinkParent];
+
+      // Case A: Uplink node DEAD -> Shortcut promotion first
+      if (!up || !up.alive || up.state === 'DEAD') {
+        const oldUp = p.uplinkParent;
+        const oldDepth = p.depth;
+        const { bestId, score } = this.pickBestParent(p.nodeId, new Set([oldUp]), true);
+        if (bestId) {
+          p.uplinkParent = bestId;
+          p.depth = this.nodes[bestId].depth + 1;
+          p.state = 'NORMAL';
+          p.flapCount += 1;
+          p.lastPacketType = 'PKT_REPARENT_ACK';
+          this.logs.push(
+            makeLog(
+              t,
+              'SHORTCUT_PROMOTE',
+              `${p.nodeId} (subtree intact!) moved ${oldUp}(d=${oldDepth}) -> ${bestId}(d=${p.depth}, S=${score}).`,
+              'ok'
+            )
+          );
+        } else {
+          p.state = 'ISOLATED_LOCAL';
+          p.localBufferCount += 1;
+          this.logs.push(
+            makeLog(
+              t,
+              'ISOLATED_LOCAL',
+              `${p.nodeId} lost uplink ${oldUp}; no peer uplink -> keeping children alive & buffering locally.`,
+              'warn'
+            )
+          );
+        }
+      }
+      // Case B: Uplink node ALIVE, ONLY link broke -> Transparent Uplink Bridge
+      else if (!this.linkOk(p.uplinkParent, p.nodeId) || !this.linkOk(p.nodeId, p.uplinkParent)) {
+        if (p.state !== 'BRIDGED') {
+          const { bestId, score } = this.pickBestParent(
+            p.nodeId,
+            new Set([p.uplinkParent]),
+            true
+          );
+          if (bestId) {
+            const oldUp = p.uplinkParent;
+            p.uplinkParent = bestId;
+            p.depth = this.nodes[bestId].depth + 1;
+            p.state = 'BRIDGED';
+            p.lastPacketType = 'PKT_UPLINK_BRIDGE_REQ';
+            this.logs.push(
+              makeLog(
+                t,
+                'UPLINK_BRIDGE',
+                `Link ${oldUp}<->${p.nodeId} broken, ${p.nodeId} ALIVE -> bridged via ${bestId}(d=${p.depth}, S=${score}). Children 100% untouched!`,
+                'warn'
+              )
+            );
+          } else {
+            p.state = 'ISOLATED_LOCAL';
+            p.localBufferCount += 1;
+            this.logs.push(
+              makeLog(
+                t,
+                'ISOLATED_LOCAL',
+                `${p.nodeId} detached from ${p.uplinkParent}; children stay alive with FLAG_ISOLATED_LOCAL + local Flash buffer.`,
+                'warn'
+              )
+            );
+          }
+        } else if (p.state === 'BRIDGED') {
+          // Keep children depths consistent
+          this.recomputeSubtreeDepths();
+        }
+      }
+    }
+
+    // 2. Child-tier handling
+    for (const c of Object.values(this.nodes)) {
+      if (!c.role.startsWith('CHILD') || !c.alive) continue;
+      const cur = c.uplinkParent ? this.nodes[c.uplinkParent] : undefined;
+      if (
+        cur &&
+        cur.alive &&
+        cur.state !== 'DEAD' &&
+        cur.cb.state !== 'OPEN' &&
+        this.linkOk(cur.nodeId, c.nodeId)
+      ) {
+        c.depth = cur.depth + 1;
+        continue;
+      }
+
+      const { bestId, score } = this.pickBestParent(c.nodeId, new Set(), false);
+      if (bestId) {
+        const oldP = c.uplinkParent ?? 'NONE';
+        c.uplinkParent = bestId;
+        c.depth = this.nodes[bestId].depth + 1;
+        c.state = 'NORMAL';
+        c.flapCount += 1;
+        c.lastPacketType = c.role === 'CHILD_RX' ? 'PKT_BEACON_RX' : 'PKT_REPARENT_REQ';
+        const mode = c.role === 'CHILD_RX' ? 'Watchdog+Beacon S(p)' : 'REPARENT_REQ S(p)';
+        this.logs.push(
+          makeLog(
+            t,
+            'CHILD_REPARENT',
+            `${c.nodeId} moved ${oldP} -> ${bestId} (d=${c.depth}, S=${score}) via ${mode}.`,
+            'ok'
+          )
+        );
+      } else {
+        c.state = 'ORPHANED';
+        this.logs.push(
+          makeLog(
+            t,
+            'ORPHANED',
+            `${c.nodeId} has NO viable in-range parent under 85% load.`,
+            'crit'
+          )
+        );
+      }
+    }
+
+    this.recomputeSubtreeDepths();
+    return this.getSnapshot();
+  }
+
+  private recomputeSubtreeDepths(): void {
+    const src = this.nodes['SRC'];
+    if (src) src.depth = 0;
+    for (let pass = 0; pass < 5; pass++) {
+      for (const n of Object.values(this.nodes)) {
+        if (n.role === 'SOURCE' || !n.uplinkParent) continue;
+        const p = this.nodes[n.uplinkParent];
+        if (p) n.depth = Math.min(MAX_DEPTH + 1, p.depth + 1);
+      }
+    }
+  }
+
+  public compressDepth(): MeshSnapshot {
+    this.tick += 1;
+    const t = this.tick;
+    let compressed = 0;
+
+    for (const n of Object.values(this.nodes)) {
+      if (n.role !== 'PARENT' || !n.alive || !n.uplinkParent) continue;
+      const { bestId, score } = this.pickBestParent(n.nodeId, new Set(), true);
+      if (!bestId || bestId === n.uplinkParent) continue;
+
+      if (this.nodes[bestId].depth + 1 < n.depth) {
+        const curScore = this.evaluateCandidate(n.nodeId, n.uplinkParent).score;
+        if (score >= curScore + HYSTERESIS_MARGIN || this.nodes[bestId].depth === 0) {
+          const oldUp = n.uplinkParent;
+          const oldD = n.depth;
+          n.uplinkParent = bestId;
+          n.depth = this.nodes[bestId].depth + 1;
+          n.state = 'NORMAL';
+          n.lastPacketType = 'PKT_TOPOLOGY_UPDATE';
+          compressed += 1;
+          this.logs.push(
+            makeLog(
+              t,
+              'DEPTH_COMPRESS',
+              `${n.nodeId} compressed ${oldUp}(d=${oldD}) -> ${bestId}(d=${n.depth}, S=${score}).`,
+              'ok'
+            )
+          );
+        }
+      }
+    }
+
+    if (compressed === 0) {
+      this.logs.push(
+        makeLog(t, 'DEPTH_COMPRESS', 'Background depth-compression pass: all parents at optimal depth.', 'info')
+      );
+    }
+
+    this.recomputeSubtreeDepths();
+    return this.getSnapshot();
+  }
+
+  public toggleNodeAlive(nodeId: string): MeshSnapshot {
+    const n = this.nodes[nodeId];
+    if (!n || n.role === 'SOURCE') return this.getSnapshot();
+    this.tick += 1;
+    if (n.alive) {
+      n.alive = false;
+      n.state = 'DEAD';
+      n.phiValue = 9.4;
+      n.phiStatus = 'DEAD';
+      this.logs.push(makeLog(this.tick, 'FAULT_INJECT', `Killed node ${nodeId} (Phi=9.40 >= 8.0 DEAD).`, 'crit'));
+    } else {
+      n.alive = true;
+      n.state = 'REBOOTED';
+      n.errorRate = 0;
+      n.cb.state = 'CLOSED';
+      this.logs.push(makeLog(this.tick, 'FAULT_INJECT', `Rebooted ${nodeId} -> entering BOOT_SYNC fence.`, 'info'));
+    }
+    return this.stepTick();
+  }
+
+  public toggleNodeDegraded(nodeId: string): MeshSnapshot {
+    const n = this.nodes[nodeId];
+    if (!n || n.role !== 'PARENT' || !n.alive) return this.getSnapshot();
+    this.tick += 1;
+    if (n.errorRate <= 0.2) {
+      n.errorRate = 0.4;
+      n.pdr = 0.6;
+      this.logs.push(makeLog(this.tick, 'FAULT_INJECT', `Injected 40% packet error on ${nodeId}.`, 'warn'));
+    } else {
+      n.errorRate = 0.0;
+      n.pdr = 1.0;
+      n.cb.state = 'CLOSED';
+      n.state = 'NORMAL';
+      n.phiValue = 0.41;
+      n.phiStatus = 'HEALTHY';
+      this.logs.push(makeLog(this.tick, 'FAULT_INJECT', `Cleared errors on ${nodeId} -> CB CLOSED.`, 'ok'));
+    }
+    return this.stepTick();
+  }
+
+  public toggleLinkBroken(a: string, b: string): MeshSnapshot {
+    this.tick += 1;
+    if (this.isLinkBroken(a, b)) {
+      this.healLink(a, b);
+      this.logs.push(makeLog(this.tick, 'FAULT_INJECT', `Healed RF link ${a} <-> ${b}.`, 'ok'));
+    } else {
+      this.breakLink(a, b, true);
+      this.logs.push(makeLog(this.tick, 'FAULT_INJECT', `Severed RF link ${a} <-> ${b}.`, 'warn'));
+    }
+    return this.stepTick();
+  }
+
+  public runScenario(id: ScenarioId): MeshSnapshot {
+    this.resetNominal();
+    if (id === 'NOMINAL') return this.getSnapshot();
+
+    if (id === 'S1_BRIDGE') {
+      this.breakLink('SRC', 'P_A', true);
+      this.logs.push(makeLog(1, 'FAULT_INJECT', 'Scenario 1: Severed SRC <-> P_A RF link (P_A stays ALIVE).', 'warn'));
+      this.stepTick();
+      return this.getSnapshot();
+    }
+
+    if (id === 'S2_SHORTCUT') {
+      this.nodes['P_A'].alive = false;
+      this.nodes['P_A'].state = 'DEAD';
+      this.nodes['P_A'].phiValue = 9.8;
+      this.nodes['P_A'].phiStatus = 'DEAD';
+      this.logs.push(makeLog(1, 'FAULT_INJECT', 'Scenario 2: P_A crashed -> L2 P_A_SUB evaluates shortcut to SRC (d=1).', 'crit'));
+      this.stepTick();
+      return this.getSnapshot();
+    }
+
+    if (id === 'S3_CASCADE') {
+      this.nodes['P_A'].alive = false;
+      this.nodes['P_A'].state = 'DEAD';
+      this.nodes['P_A'].phiValue = 9.5;
+      this.nodes['P_A'].phiStatus = 'DEAD';
+      this.nodes['P_B'].errorRate = 0.4;
+      this.nodes['P_B'].pdr = 0.6;
+      this.logs.push(makeLog(1, 'FAULT_INJECT', 'Scenario 3: P_A dead + P_B 40% error rate (CB_OPEN).', 'crit'));
+      this.stepTick();
+      this.nodes['P_A'].alive = true;
+      this.nodes['P_A'].state = 'REBOOTED';
+      this.stepTick();
+      return this.getSnapshot();
+    }
+
+    if (id === 'S4_ISOLATED') {
+      this.breakLink('SRC', 'P_A', true);
+      this.breakLink('P_B', 'P_A', true);
+      delete this.nodes['P_A_SUB'].rfRssi['SRC'];
+      delete this.nodes['P_A_SUB'].rfRssi['P_B'];
+      delete this.nodes['C_A1'].rfRssi['P_B'];
+      delete this.nodes['C_A1'].rfRssi['P_C'];
+      delete this.nodes['C_A2_RX'].rfRssi['P_B'];
+      delete this.nodes['C_A2_RX'].rfRssi['P_C'];
+      this.logs.push(makeLog(1, 'FAULT_INJECT', 'Scenario 4: Fully detached P_A island -> Local Flash Buffer mode.', 'warn'));
+      this.stepTick();
+      return this.getSnapshot();
+    }
+
+    return this.getSnapshot();
+  }
+
+  public auditTopology(): TopologyAudit {
+    const adj: Record<string, Set<string>> = {};
+    for (const n of Object.values(this.nodes)) {
+      if (n.alive) adj[n.nodeId] = new Set<string>();
+    }
+    for (const u of Object.keys(adj)) {
+      const nu = this.nodes[u];
+      for (const v of Object.keys(nu.rfRssi)) {
+        if (adj[v] && this.linkOk(u, v)) {
+          adj[u].add(v);
+          adj[v].add(u);
+        }
+      }
+    }
+
+    const isolates = Object.entries(adj)
+      .filter(([, nbrs]) => nbrs.size === 0)
+      .map(([u]) => u)
+      .sort();
+    const leaves = Object.entries(adj)
+      .filter(([, nbrs]) => nbrs.size === 1)
+      .map(([u]) => u)
+      .sort();
+
+    const seen = new Set<string>();
+    let componentCount = 0;
+    for (const node of Object.keys(adj)) {
+      if (seen.has(node)) continue;
+      componentCount += 1;
+      const q: string[] = [node];
+      seen.add(node);
+      while (q.length > 0) {
+        const cur = q.shift()!;
+        for (const nxt of adj[cur]) {
+          if (!seen.has(nxt)) {
+            seen.add(nxt);
+            q.push(nxt);
+          }
+        }
+      }
+    }
+
+    // Tarjan Articulation Points
+    const disc: Record<string, number> = {};
+    const low: Record<string, number> = {};
+    const parent: Record<string, string | null> = {};
+    const ap = new Set<string>();
+    let timer = 0;
+
+    const dfs = (u: string) => {
+      let children = 0;
+      disc[u] = timer;
+      low[u] = timer;
+      timer += 1;
+      for (const v of adj[u]) {
+        if (disc[v] === undefined) {
+          parent[v] = u;
+          children += 1;
+          dfs(v);
+          low[u] = Math.min(low[u], low[v]);
+          if (parent[u] === null && children > 1) ap.add(u);
+          if (parent[u] !== null && low[v] >= disc[u]) ap.add(u);
+        } else if (v !== parent[u]) {
+          low[u] = Math.min(low[u], disc[v]);
+        }
+      }
+    };
+
+    for (const node of Object.keys(adj)) {
+      if (disc[node] === undefined) {
+        parent[node] = null;
+        dfs(node);
+      }
+    }
+
+    return {
+      isolates,
+      leaves,
+      componentCount,
+      articulationPoints: Array.from(ap).sort(),
+    };
+  }
+
+  public operationalChildren(): { count: number; total: number; ops: string[]; reached: string[] } {
+    const reached = new Set<string>();
+    const src = this.nodes['SRC'];
+    if (src && src.alive) {
+      reached.add('SRC');
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const n of Object.values(this.nodes)) {
+          if (reached.has(n.nodeId) || !n.alive || !n.uplinkParent) continue;
+          if (reached.has(n.uplinkParent) && this.linkOk(n.uplinkParent, n.nodeId)) {
+            reached.add(n.nodeId);
+            changed = true;
+          }
+        }
+      }
+    }
+    const children = Object.values(this.nodes).filter((n) => n.role.startsWith('CHILD'));
+    const ops = children
+      .filter((n) => reached.has(n.nodeId))
+      .map((n) => n.nodeId)
+      .sort();
+    return {
+      count: ops.length,
+      total: children.length,
+      ops,
+      reached: Array.from(reached).sort(),
+    };
+  }
+
+  public buildWireFramePreview(nodeId: string): WireFramePreview | null {
+    const n = this.nodes[nodeId];
+    if (!n) return null;
+    const typeMap: Record<PacketType, string> = {
+      PKT_HB: '0x01',
+      PKT_BEACON_RX: '0x02',
+      PKT_DATA_RFID: '0x03',
+      PKT_ACK: '0x04',
+      PKT_TOPOLOGY_UPDATE: '0x07',
+      PKT_ADOPTION_BEACON: '0x08',
+      PKT_REPARENT_REQ: '0x09',
+      PKT_REPARENT_ACK: '0x0A',
+      PKT_FENCE_DEMOTE: '0x0B',
+      PKT_STATE_MIRROR: '0x0D',
+      PKT_LOAD_SHED_ALERT: '0x0E',
+      PKT_UPLINK_BRIDGE_REQ: '0x0F',
+      PKT_UPLINK_BRIDGE_ACK: '0x10',
+    };
+
+    const flags: string[] = [];
+    if (n.role === 'CHILD_RX') flags.push('FLAG_RX_ONLY_BCN');
+    if (n.state === 'DEGRADED') flags.push('FLAG_DEGRADED');
+    if (n.state === 'BRIDGED') flags.push('FLAG_UPLINK_BRIDGED');
+    if (n.state === 'ISOLATED_LOCAL') flags.push('FLAG_ISOLATED_LOCAL');
+    if (this.activeChildLoad(n.nodeId) >= LOAD_SHED_RATIO) flags.push('FLAG_LOAD_SHEDDING');
+    if (flags.length === 0) flags.push('FLAG_REQ_ACK');
+
+    const payloadLen = n.lastPacketType === 'PKT_DATA_RFID' ? 16 : 6;
+    const totalBytes = 15 + payloadLen + 8 + 2;
+
+    return {
+      version: '0x04',
+      type: n.lastPacketType,
+      typeHex: typeMap[n.lastPacketType] ?? '0x01',
+      srcId: n.nodeId,
+      dstId: n.uplinkParent ?? '0xFFFF',
+      origId: n.nodeId,
+      epoch: n.epoch,
+      seqNum: n.seqNum,
+      flags,
+      payloadLen,
+      hmacHex: `A4 7F ${((n.numericId >> 8) & 0xff).toString(16).padStart(2, '0').toUpperCase()} ${(n.seqNum & 0xff).toString(16).padStart(2, '0').toUpperCase()} 91 C2 0E 5B`,
+      crc16Hex: `0x${((0x4a2f ^ n.seqNum ^ (n.epoch << 4)) & 0xffff).toString(16).padStart(4, '0').toUpperCase()}`,
+      totalBytes,
+    };
+  }
+
+  public getSnapshot(): MeshSnapshot {
+    const clonedNodes: Record<string, MeshNode> = {};
+    for (const [k, v] of Object.entries(this.nodes)) {
+      clonedNodes[k] = {
+        ...v,
+        rfRssi: { ...v.rfRssi },
+        brokenLinks: [...v.brokenLinks],
+        cb: { ...v.cb },
+      };
+    }
+    const ops = this.operationalChildren();
+    return {
+      tick: this.tick,
+      nodes: clonedNodes,
+      logs: [...this.logs].slice(-80),
+      audit: this.auditTopology(),
+      operationalCount: ops.count,
+      totalChildren: ops.total,
+      operationalIds: ops.ops,
+      reachedIds: ops.reached,
+    };
+  }
+}
