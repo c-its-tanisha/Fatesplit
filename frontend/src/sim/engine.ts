@@ -829,6 +829,18 @@ export class DepthAwareRFIDEngine {
     };
   }
 
+  public loadNodesFromSnapshot(nodes: Record<string, MeshNode>): void {
+    this.nodes = {};
+    for (const [k, v] of Object.entries(nodes)) {
+      this.nodes[k] = {
+        ...v,
+        rfRssi: { ...v.rfRssi },
+        brokenLinks: [...v.brokenLinks],
+        cb: { ...v.cb },
+      };
+    }
+  }
+
   public getSnapshot(): MeshSnapshot {
     const clonedNodes: Record<string, MeshNode> = {};
     for (const [k, v] of Object.entries(this.nodes)) {

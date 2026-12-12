@@ -25,6 +25,11 @@ export const App: React.FC = () => {
     engineRef.current = new DepthAwareRFIDEngine();
   }
 
+  const inspectorEngineRef = useRef<DepthAwareRFIDEngine | null>(null);
+  if (!inspectorEngineRef.current) {
+    inspectorEngineRef.current = new DepthAwareRFIDEngine();
+  }
+
   const adapterRef = useRef<MeshBackendAdapter | null>(null);
   if (!adapterRef.current) {
     adapterRef.current = new MeshBackendAdapter();
@@ -39,14 +44,22 @@ export const App: React.FC = () => {
 
   // Dual-mode state
   const [mode, setMode] = useState<ConnectionMode>('LOCAL_TS');
-  const [wsUrl, setWsUrl] = useState<string>('ws://localhost:8000/ws/mesh');
+  const [wsUrl, setWsUrl] = useState<string>('ws://localhost:8000/ws');
   const [wsStatus, setWsStatus] = useState<WsStatus>('DISCONNECTED');
   const [wsDetail, setWsDetail] = useState<string>('');
   const [contractOpen, setContractOpen] = useState<boolean>(false);
 
   const dispatchCommand = (cmd: BackendCommand) => {
-    if (mode === 'LIVE_WS' && wsStatus === 'CONNECTED') {
-      adapterRef.current!.sendCommand(cmd);
+    if (cmd.action === 'run_scenario') {
+      setActiveScenario(cmd.scenario);
+    } else if (cmd.action === 'reset') {
+      setActiveScenario('NOMINAL');
+    }
+
+    if (mode === 'LIVE_WS') {
+      void adapterRef.current!.sendRestCommand(cmd, snapshot).then((next) => {
+        if (next) setSnapshot(next);
+      });
       return;
     }
 
@@ -55,7 +68,6 @@ export const App: React.FC = () => {
     switch (cmd.action) {
       case 'reset':
         next = eng.resetNominal();
-        setActiveScenario('NOMINAL');
         break;
       case 'step_tick':
         next = eng.stepTick();
@@ -64,7 +76,6 @@ export const App: React.FC = () => {
         next = eng.compressDepth();
         break;
       case 'run_scenario':
-        setActiveScenario(cmd.scenario);
         next = eng.runScenario(cmd.scenario);
         break;
       case 'toggle_node':
@@ -119,8 +130,9 @@ export const App: React.FC = () => {
   const nodeCount = Object.keys(snapshot.nodes).length;
 
   const candidates = useMemo(() => {
-    if (mode === 'LOCAL_TS') {
-      return engineRef.current!.explainCandidates(selectedNode.nodeId);
+    if (mode === 'LIVE_WS') {
+      inspectorEngineRef.current!.loadNodesFromSnapshot(snapshot.nodes);
+      return inspectorEngineRef.current!.explainCandidates(selectedNode.nodeId);
     }
     return engineRef.current!.explainCandidates(selectedNode.nodeId);
   }, [snapshot, selectedNode.nodeId, mode]);
@@ -133,8 +145,12 @@ export const App: React.FC = () => {
   }, [snapshot.nodes, selectedNode]);
 
   const wireFrame = useMemo(() => {
+    if (mode === 'LIVE_WS') {
+      inspectorEngineRef.current!.loadNodesFromSnapshot(snapshot.nodes);
+      return inspectorEngineRef.current!.buildWireFramePreview(selectedNode.nodeId);
+    }
     return engineRef.current!.buildWireFramePreview(selectedNode.nodeId);
-  }, [snapshot, selectedNode.nodeId]);
+  }, [snapshot, selectedNode.nodeId, mode]);
 
   const opPct =
     snapshot.totalChildren > 0
@@ -211,8 +227,8 @@ export const App: React.FC = () => {
                 className="ws-input"
                 value={wsUrl}
                 onChange={(e) => setWsUrl(e.target.value)}
-                placeholder="ws://localhost:8000/ws/mesh"
-                title={wsDetail || 'Python FastAPI WebSocket endpoint'}
+                placeholder="ws://localhost:8000/ws"
+                title={wsDetail || 'Fatesplit Node.js WebSocket endpoint'}
               />
               <span
                 className={`led ${
