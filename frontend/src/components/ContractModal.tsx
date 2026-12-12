@@ -12,18 +12,14 @@ export const ContractModal: React.FC<ContractModalProps> = ({ open, onClose }) =
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-        <div className="section-hdr" style={{ marginBottom: 4 }}>
-          <span className="section-title" style={{ color: 'var(--cyan)' }}>
-            PYTHON BACKEND WEBSOCKET CONTRACT (network_simulator.py)
-          </span>
+        <div className="section-hdr" style={{ marginBottom: 6 }}>
+          <span className="section-title">Node.js backend API contract</span>
           <button className="ctrl-btn" onClick={onClose}>
             Close
           </button>
         </div>
-        <p style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
-          Share this schema with your backend teammate so{' '}
-          <code className="mono">DepthAwareRFIDNetwork</code> can stream live snapshots into the
-          frontend when switched to <code className="mono">LIVE BACKEND (WS)</code> mode.
+        <p style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+          Endpoints used by Live WS mode in <code className="mono">backend/src/server.js</code>.
         </p>
         <pre className="code-pre">{BACKEND_WS_CONTRACT}</pre>
       </div>

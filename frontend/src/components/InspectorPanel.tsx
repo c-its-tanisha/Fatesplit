@@ -11,6 +11,13 @@ interface InspectorPanelProps {
   onToggleUplink: (a: string, b: string) => void;
 }
 
+function formatStateLabel(state: string): string {
+  return state
+    .toLowerCase()
+    .replace(/_/g, ' ')
+    .replace(/^\w/, (c) => c.toUpperCase());
+}
+
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   node,
   activeLoadRatio,
@@ -22,49 +29,63 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 }) => {
   const loadPct = Math.round(activeLoadRatio * 100);
   const loadColor =
-    loadPct >= 85 ? 'var(--crimson)' : loadPct >= 65 ? 'var(--amber)' : 'var(--emerald)';
+    loadPct >= 85 ? 'var(--fault)' : loadPct >= 65 ? 'var(--warn)' : 'var(--ok)';
+
+  const statusDotColor =
+    !node.alive || node.state === 'DEAD' || node.state === 'ORPHANED'
+      ? 'var(--fault)'
+      : node.state === 'BRIDGED' || node.state === 'DEGRADED' || node.state === 'ISOLATED_LOCAL'
+      ? 'var(--warn)'
+      : 'var(--ok)';
+
+  const phiDotColor =
+    node.phiStatus === 'DEAD'
+      ? 'var(--fault)'
+      : node.phiStatus === 'DEGRADED'
+      ? 'var(--warn)'
+      : 'var(--ok)';
+
+  const cbDotColor =
+    node.cb.state === 'OPEN'
+      ? 'var(--fault)'
+      : node.cb.state === 'HALF_OPEN'
+      ? 'var(--warn)'
+      : 'var(--ok)';
+
+  const pdrDotColor =
+    node.pdr < 0.7 ? 'var(--fault)' : node.pdr < 0.9 ? 'var(--warn)' : 'var(--ok)';
 
   return (
     <aside className="inspector-pane">
-      {/* Node Header & Fault Injection */}
+      {/* Header: Large name, muted mono address, small dot-pill */}
       <div className="pane-section">
-        <div className="section-hdr">
+        <div className="section-hdr" style={{ alignItems: 'flex-start', marginBottom: 10 }}>
           <div>
-            <div className="section-title">NODE INSPECTOR</div>
-            <div className="mono" style={{ fontSize: 15, fontWeight: 600, marginTop: 2 }}>
-              {node.nodeId}{' '}
-              <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                (0x{node.numericId.toString(16).padStart(4, '0').toUpperCase()})
-              </span>
+            <div className="inspector-node-title">{node.nodeId}</div>
+            <div className="inspector-addr">
+              0x{node.numericId.toString(16).padStart(4, '0').toUpperCase()}
             </div>
           </div>
-          <span
-            className="mono"
-            style={{
-              fontSize: 10,
-              padding: '2px 7px',
-              border: '1px solid var(--border-strong)',
-              color: node.alive ? 'var(--emerald)' : 'var(--crimson)',
-            }}
-          >
-            {node.state}
+          <span className="status-pill">
+            <span className="status-dot" style={{ background: statusDotColor }} />
+            <span>{formatStateLabel(node.state)}</span>
           </span>
         </div>
 
         {node.role !== 'SOURCE' && (
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button
               className={`ctrl-btn ${node.alive ? 'danger' : 'primary'}`}
               onClick={() => onToggleAlive(node.nodeId)}
             >
-              {node.alive ? 'Kill Node' : 'Reboot (BOOT_SYNC)'}
+              {node.alive ? 'Kill node' : 'Reboot node'}
             </button>
             {node.role === 'PARENT' && node.alive && (
               <button
                 className={`ctrl-btn ${node.errorRate > 0.2 ? 'primary' : ''}`}
                 onClick={() => onToggleDegraded(node.nodeId)}
               >
-                {node.errorRate > 0.2 ? 'Clear 40% Err' : 'Trip CB (40% Err)'}
+                {node.errorRate > 0.2 ? 'Clear 40% error' : 'Trip circuit breaker'}
               </button>
             )}
             {node.uplinkParent && (
@@ -72,70 +93,78 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 className="ctrl-btn"
                 onClick={() => onToggleUplink(node.uplinkParent!, node.nodeId)}
               >
-                Toggle {node.uplinkParent}↔{node.nodeId}
+                Toggle {node.uplinkParent} ↔ {node.nodeId}
               </button>
             )}
           </div>
         )}
       </div>
 
-      {/* Telemetry Grid */}
+      {/* Telemetry Hierarchy: 3 Hero Metrics + Compact 2-Col KV List */}
       <div className="pane-section">
         <div className="section-hdr">
-          <span className="section-title">RF &amp; RESILIENCE TELEMETRY</span>
-          <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-            UPLINK: {node.uplinkParent ?? 'ROOT'}
-          </span>
+          <span className="section-title">Node telemetry</span>
+          <span className="section-meta">{node.flapCount} flaps</span>
         </div>
-        <div className="kv-grid">
-          <div className="kv-cell">
-            <div className="kv-k">Role / Rank</div>
-            <div className="kv-v">
-              {node.role} · d={node.depth}
+
+        <div className="hero-metrics">
+          <div className="hero-metric">
+            <div className="hero-metric-label">
+              <span className="status-dot" style={{ background: pdrDotColor }} />
+              <span>PDR</span>
+            </div>
+            <div className="hero-metric-val">{Math.round(node.pdr * 100)}%</div>
+          </div>
+
+          <div className="hero-metric">
+            <div className="hero-metric-label">
+              <span className="status-dot" style={{ background: phiDotColor }} />
+              <span>Phi accrual</span>
+            </div>
+            <div className="hero-metric-val">{node.phiValue.toFixed(2)}</div>
+          </div>
+
+          <div className="hero-metric">
+            <div className="hero-metric-label">
+              <span className="status-dot" style={{ background: cbDotColor }} />
+              <span>Breaker</span>
+            </div>
+            <div className="hero-metric-val" style={{ fontSize: 16, paddingTop: 4 }}>
+              {formatStateLabel(node.cb.state)}
             </div>
           </div>
-          <div className="kv-cell">
-            <div className="kv-k">Epoch / Seq</div>
-            <div className="kv-v">
-              e={node.epoch} · #{node.seqNum}
-            </div>
+        </div>
+
+        <div className="kv-list">
+          <div className="kv-item">
+            <span className="kv-k">Role and depth</span>
+            <span className="kv-v">
+              {formatStateLabel(node.role)} · d{node.depth}
+            </span>
           </div>
-          <div className="kv-cell">
-            <div className="kv-k">Phi Accrual (φ)</div>
-            <div
+          <div className="kv-item">
+            <span className="kv-k">Uplink parent</span>
+            <span className="kv-v">{node.uplinkParent ?? 'Root'}</span>
+          </div>
+          <div className="kv-item">
+            <span className="kv-k">Epoch / sequence</span>
+            <span className="kv-v">
+              e{node.epoch} · #{node.seqNum}
+            </span>
+          </div>
+          <div className="kv-item">
+            <span className="kv-k">Local NVM buffer</span>
+            <span
               className="kv-v"
-              style={{
-                color:
-                  node.phiStatus === 'DEAD'
-                    ? 'var(--crimson)'
-                    : node.phiStatus === 'DEGRADED'
-                    ? 'var(--amber)'
-                    : 'var(--emerald)',
-              }}
+              style={{ color: node.localBufferCount > 0 ? 'var(--warn)' : 'var(--text)' }}
             >
-              {node.phiValue.toFixed(2)} ({node.phiStatus})
-            </div>
+              {node.localBufferCount} frames
+            </span>
           </div>
-          <div className="kv-cell">
-            <div className="kv-k">Circuit Breaker</div>
-            <div
-              className="kv-v"
-              style={{
-                color:
-                  node.cb.state === 'OPEN'
-                    ? 'var(--crimson)'
-                    : node.cb.state === 'HALF_OPEN'
-                    ? 'var(--amber)'
-                    : 'var(--emerald)',
-              }}
-            >
-              {node.cb.state} ({Math.round(node.errorRate * 100)}% err)
-            </div>
-          </div>
-          <div className="kv-cell">
-            <div className="kv-k">Error / Delay %</div>
-            <div className="kv-v">
-              {node.alive ? Math.round(node.errorRate * 100) : 100}% err ·{' '}
+          <div className="kv-item">
+            <span className="kv-k">Error / delay</span>
+            <span className="kv-v">
+              {node.alive ? Math.round(node.errorRate * 100) : 100}% ·{' '}
               {node.delayPct ??
                 (node.alive
                   ? Math.min(
@@ -145,57 +174,39 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         Math.round(node.errorRate * 40)
                     )
                   : 100)}
-              % dly
-            </div>
-          </div>
-          <div className="kv-cell">
-            <div className="kv-k">PDR / Flaps</div>
-            <div className="kv-v">
-              {Math.round(node.pdr * 100)}% · {node.flapCount}
-            </div>
-          </div>
-          <div className="kv-cell">
-            <div className="kv-k">Local NVM Buffer</div>
-            <div
-              className="kv-v"
-              style={{ color: node.localBufferCount > 0 ? 'var(--violet)' : 'var(--text-primary)' }}
-            >
-              {node.localBufferCount} frames
-            </div>
+              %
+            </span>
           </div>
         </div>
 
         {(node.role === 'SOURCE' || node.role === 'PARENT') && (
-          <div style={{ marginTop: 10 }}>
-            <div
-              className="mono"
-              style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10 }}
-            >
-              <span style={{ color: 'var(--text-secondary)' }}>CHILD LOAD / 85% SHED GATE</span>
-              <span style={{ color: loadColor }}>{loadPct}%</span>
+          <div style={{ marginTop: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+              <span style={{ color: 'var(--text-muted)' }}>Child load (85% shed gate)</span>
+              <span className="mono" style={{ color: loadColor, fontWeight: 600 }}>
+                {loadPct}%
+              </span>
             </div>
             <div className="load-bar-track">
               <div
                 className="load-bar-fill"
                 style={{ width: `${Math.min(100, loadPct)}%`, background: loadColor }}
               />
-              <div className="load-bar-limit" title="85% Load Shedding Threshold" />
+              <div className="load-bar-limit" title="85% load shedding threshold" />
             </div>
           </div>
         )}
       </div>
 
-      {/* S(p) Parent Stability Score Breakdown */}
+      {/* S(p) Parent Candidates */}
       {node.role !== 'SOURCE' && (
         <div className="pane-section">
           <div className="section-hdr">
-            <span className="section-title">S(p) PARENT CANDIDATES</span>
-            <span className="mono" style={{ fontSize: 9.5, color: 'var(--text-muted)' }}>
-              +15 HYSTERESIS
-            </span>
+            <span className="section-title">Parent candidates S(p)</span>
+            <span className="section-meta">+15 hysteresis</span>
           </div>
           {candidates.length === 0 ? (
-            <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
               No RF parent candidates in range.
             </div>
           ) : (
@@ -207,27 +218,27 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 }`}
               >
                 <div className="cand-top">
-                  <div className="mono" style={{ fontSize: 11, fontWeight: 600 }}>
-                    {c.candId}{' '}
-                    <span style={{ color: 'var(--text-secondary)', fontWeight: 400 }}>
-                      (d={c.candDepth} · {c.rssiDbm}dBm)
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>
+                    <span className="mono">{c.candId}</span>{' '}
+                    <span className="mono" style={{ color: 'var(--text-muted)', fontWeight: 400, fontSize: 12 }}>
+                      d{c.candDepth} · {c.rssiDbm} dBm
                     </span>
                   </div>
                   {c.eligible ? (
                     <span
                       className="mono"
                       style={{
-                        fontSize: 11,
+                        fontSize: 12,
                         fontWeight: 600,
-                        color: c.isCurrent ? 'var(--cyan)' : 'var(--emerald)',
+                        color: c.isCurrent ? 'var(--accent)' : 'var(--ok)',
                       }}
                     >
-                      S={c.score.toFixed(1)}
-                      {c.isCurrent ? ' · CUR' : c.beatsHysteresis ? ' · +15↑' : ''}
+                      {c.score.toFixed(1)}
+                      {c.isCurrent ? ' · Current' : c.beatsHysteresis ? ' · +15' : ''}
                     </span>
                   ) : (
-                    <span className="mono" style={{ fontSize: 10, color: 'var(--crimson)' }}>
-                      GATE: {c.rejectReason}
+                    <span className="mono" style={{ fontSize: 12, color: 'var(--fault)' }}>
+                      {c.rejectReason}
                     </span>
                   )}
                 </div>
@@ -235,27 +246,27 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 {c.eligible && (
                   <div className="cand-bars">
                     <div>
-                      <div>LQ {c.linkQ.toFixed(0)}</div>
+                      <div>Link {c.linkQ.toFixed(0)}</div>
                       <div className="mini-bar">
-                        <div style={{ width: `${c.linkQ}%`, background: 'var(--cyan)' }} />
+                        <div style={{ width: `${c.linkQ}%`, background: 'var(--accent)' }} />
                       </div>
                     </div>
                     <div>
-                      <div>DPT {c.depthBonus.toFixed(0)}</div>
+                      <div>Depth {c.depthBonus.toFixed(0)}</div>
                       <div className="mini-bar">
-                        <div style={{ width: `${c.depthBonus}%`, background: 'var(--emerald)' }} />
+                        <div style={{ width: `${c.depthBonus}%`, background: 'var(--ok)' }} />
                       </div>
                     </div>
                     <div>
-                      <div>LD {c.loadHeadroom.toFixed(0)}</div>
+                      <div>Load {c.loadHeadroom.toFixed(0)}</div>
                       <div className="mini-bar">
-                        <div style={{ width: `${c.loadHeadroom}%`, background: 'var(--amber)' }} />
+                        <div style={{ width: `${c.loadHeadroom}%`, background: 'var(--warn)' }} />
                       </div>
                     </div>
                     <div>
-                      <div>STB {c.stability.toFixed(0)}</div>
+                      <div>Stab {c.stability.toFixed(0)}</div>
                       <div className="mini-bar">
-                        <div style={{ width: `${c.stability}%`, background: 'var(--violet)' }} />
+                        <div style={{ width: `${c.stability}%`, background: 'var(--text-muted)' }} />
                       </div>
                     </div>
                   </div>
@@ -270,41 +281,43 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       {wireFrame && (
         <div className="pane-section">
           <div className="section-hdr">
-            <span className="section-title">WIRE FRAME (rfid_mesh_protocol.h)</span>
-            <span className="mono" style={{ fontSize: 10, color: 'var(--cyan)' }}>
-              {wireFrame.totalBytes} B
-            </span>
+            <span className="section-title">Wire frame</span>
+            <span className="mono section-meta">{wireFrame.totalBytes} B</span>
           </div>
           <div className="wire-box">
             <div className="wire-row">
-              <span>VER / TYPE</span>
-              <span style={{ color: 'var(--text-primary)' }}>
+              <span>Version / type</span>
+              <span className="mono" style={{ color: 'var(--text)' }}>
                 {wireFrame.version} · {wireFrame.type} ({wireFrame.typeHex})
               </span>
             </div>
             <div className="wire-row">
-              <span>SRC → DST</span>
-              <span style={{ color: 'var(--text-primary)' }}>
+              <span>Route</span>
+              <span className="mono" style={{ color: 'var(--text)' }}>
                 {wireFrame.srcId} → {wireFrame.dstId}
               </span>
             </div>
             <div className="wire-row">
-              <span>EPOCH / SEQ</span>
-              <span>
-                e={wireFrame.epoch} · seq={wireFrame.seqNum}
+              <span>Epoch / seq</span>
+              <span className="mono">
+                e{wireFrame.epoch} · #{wireFrame.seqNum}
               </span>
             </div>
             <div className="wire-row">
-              <span>FLAGS</span>
-              <span style={{ color: 'var(--amber)' }}>{wireFrame.flags.join(' | ')}</span>
+              <span>Flags</span>
+              <span className="mono" style={{ color: 'var(--warn)' }}>
+                {wireFrame.flags.join(' | ')}
+              </span>
             </div>
             <div className="wire-row">
-              <span>HMAC8</span>
-              <span>{wireFrame.hmacHex}</span>
+              <span>HMAC-8</span>
+              <span className="mono">{wireFrame.hmacHex}</span>
             </div>
             <div className="wire-row">
-              <span>CRC-16/CCITT</span>
-              <span style={{ color: 'var(--emerald)' }}>{wireFrame.crc16Hex}</span>
+              <span>CRC-16</span>
+              <span className="mono" style={{ color: 'var(--ok)' }}>
+                {wireFrame.crc16Hex}
+              </span>
             </div>
           </div>
         </div>

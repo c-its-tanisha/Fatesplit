@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MeshNode, MeshSnapshot } from '../types/mesh';
 import { depthBonus } from '../sim/engine';
 
@@ -9,37 +9,80 @@ interface MeshCanvasProps {
   onToggleLink: (a: string, b: string) => void;
 }
 
-const VIEW_W = 1140;
-const VIEW_H = 540;
+const BASE_W = 1120;
+const BASE_H = 560;
+const NODE_W = 136;
+const NODE_H = 66;
 const DEPTH_Y: Record<number, number> = {
-  0: 76,
-  1: 204,
-  2: 344,
-  3: 472,
+  0: 70,
+  1: 196,
+  2: 326,
+  3: 454,
 };
 
 const DEPTH_LABELS: Array<{ depth: number; title: string }> = [
-  { depth: 0, title: 'L0 · SOURCE' },
-  { depth: 1, title: 'L1 · BACKBONE' },
-  { depth: 2, title: 'L2 · EDGE' },
-  { depth: 3, title: 'L3 · LEAF' },
+  { depth: 0, title: 'L0 Source' },
+  { depth: 1, title: 'L1 Backbone' },
+  { depth: 2, title: 'L2 Edge' },
+  { depth: 3, title: 'L3 Leaf' },
 ];
 
-function stateColor(node: MeshNode): string {
-  if (!node.alive || node.state === 'DEAD') return '#EF4444';
-  switch (node.state) {
-    case 'BRIDGED':
-      return '#F59E0B';
-    case 'DEGRADED':
-      return '#F59E0B';
-    case 'ISOLATED_LOCAL':
-      return '#A78BFA';
-    case 'ORPHANED':
-      return '#EF4444';
-    default:
-      return node.role === 'SOURCE' ? '#22D3EE' : '#10B981';
-  }
+interface NodeVisual {
+  border: string;
+  fill: string;
+  dot: string;
+  dashed?: boolean;
 }
+
+function getNodeVisual(node: MeshNode): NodeVisual {
+  if (!node.alive || node.state === 'DEAD' || node.state === 'ORPHANED') {
+    return {
+      border: 'var(--fault)',
+      fill: 'var(--fault-tint)',
+      dot: 'var(--fault)',
+    };
+  }
+  if (node.state === 'ISOLATED_LOCAL') {
+    return {
+      border: 'var(--text-muted)',
+      fill: 'var(--isolated-tint)',
+      dot: 'var(--warn)',
+      dashed: true,
+    };
+  }
+  if (node.state === 'BRIDGED' || node.state === 'DEGRADED') {
+    return {
+      border: 'var(--warn)',
+      fill: 'var(--warn-tint)',
+      dot: 'var(--warn)',
+    };
+  }
+  return {
+    border: 'var(--ok)',
+    fill: 'var(--ok-tint)',
+    dot: 'var(--ok)',
+  };
+}
+
+type TooltipData =
+  | {
+      kind: 'node';
+      x: number;
+      y: number;
+      node: MeshNode;
+      uplinkRssi?: number;
+    }
+  | {
+      kind: 'link';
+      x: number;
+      y: number;
+      a: string;
+      b: string;
+      rssi: number;
+      broken: boolean;
+      parentDepth: number;
+      pdr: number;
+    };
 
 export const MeshCanvas: React.FC<MeshCanvasProps> = ({
   snapshot,
@@ -47,10 +90,19 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
   onSelectNode,
   onToggleLink,
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({
+    w: BASE_W,
+    h: BASE_H,
+  });
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [customPos, setCustomPos] = useState<Record<string, { x: number; y: number }>>({});
+  const [helpOpen, setHelpOpen] = useState<boolean>(false);
+  const [tooltip, setTooltip] = useState<TooltipData | null>(null);
+  const [reducedMotion, setReducedMotion] = useState<boolean>(false);
+  const hasAutoFitRef = useRef<boolean>(false);
 
   const dragRef = useRef<{
     mode: 'none' | 'pan' | 'node';
@@ -62,7 +114,161 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
     origY: number;
   }>({ mode: 'none', moved: false, startX: 0, startY: 0, origX: 0, origY: 0 });
 
-  const clampZoom = (z: number) => Math.max(0.55, Math.min(2.8, z));
+  const nodes = Object.values(snapshot.nodes);
+  const reachedSet = useMemo(() => new Set(snapshot.reachedIds), [snapshot.reachedIds]);
+  const apSet = useMemo(
+    () => new Set(snapshot.audit.articulationPoints),
+    [snapshot.audit.articulationPoints]
+  );
+
+  // Respect prefers-reduced-motion
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReducedMotion(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  // Track canvas container dimensions on load and resize
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const { width, height } = entry.contentRect;
+        if (width > 0 && height > 0) {
+          setViewportSize({ w: width, h: height });
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Non-overlapping coordinates per depth tier
+  const coords = useMemo(() => {
+    const map: Record<string, { x: number; y: number }> = {};
+    const byDepth: Record<number, MeshNode[]> = {};
+    for (const n of nodes) {
+      const d = Math.max(0, Math.min(3, n.depth));
+      if (!byDepth[d]) byDepth[d] = [];
+      byDepth[d].push(n);
+    }
+
+    const minSpacing = 148;
+    const leftBound = 165;
+    const rightBound = BASE_W - 60;
+
+    for (const [dStr, tier] of Object.entries(byDepth)) {
+      const d = Number(dStr);
+      const sorted = [...tier].sort(
+        (a, b) => a.xHint - b.xHint || a.nodeId.localeCompare(b.nodeId)
+      );
+      const rawXs = sorted.map((n) => leftBound + (n.xHint / 100) * (rightBound - leftBound));
+
+      for (let i = 1; i < rawXs.length; i++) {
+        if (rawXs[i] - rawXs[i - 1] < minSpacing) {
+          rawXs[i] = rawXs[i - 1] + minSpacing;
+        }
+      }
+      const overflow = rawXs[rawXs.length - 1] - rightBound;
+      if (overflow > 0) {
+        const shift = Math.min(overflow, Math.max(0, rawXs[0] - leftBound));
+        for (let i = 0; i < rawXs.length; i++) {
+          rawXs[i] -= shift;
+        }
+      }
+
+      sorted.forEach((n, idx) => {
+        const autoPos = {
+          x: Math.max(leftBound, rawXs[idx]),
+          y: DEPTH_Y[d] ?? 454,
+        };
+        map[n.nodeId] = customPos[n.nodeId] ?? autoPos;
+      });
+    }
+    return map;
+  }, [nodes, customPos]);
+
+  // Fit tree nicely inside the current viewport (leaving room for bottom-left legend)
+  const fitTreeToCanvas = useCallback(() => {
+    const pts = Object.values(coords);
+    if (pts.length === 0) return;
+
+    let minX = 12;
+    let maxX = Math.max(...pts.map((p) => p.x + NODE_W / 2));
+    let minY = Math.min(...pts.map((p) => p.y - NODE_H / 2));
+    let maxY = Math.max(...pts.map((p) => p.y + NODE_H / 2));
+
+    const padX = 36;
+    const padTop = 36;
+    const padBottom = 64;
+    const contentW = Math.max(1, maxX - minX + padX * 2);
+    const contentH = Math.max(1, maxY - minY + padTop + padBottom);
+
+    const scale = Math.max(
+      0.55,
+      Math.min(1.6, Math.min(viewportSize.w / contentW, viewportSize.h / contentH))
+    );
+
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    setZoom(scale);
+    setPan({
+      x: viewportSize.w / 2 - cx * scale,
+      y: (viewportSize.h - 24) / 2 - cy * scale,
+    });
+  }, [coords, viewportSize]);
+
+  // Auto-fit on load and on viewport resize only (never on node drag)
+  const fitRef = useRef(fitTreeToCanvas);
+  fitRef.current = fitTreeToCanvas;
+
+  useEffect(() => {
+    if (viewportSize.w > 0 && viewportSize.h > 0) {
+      fitRef.current();
+      hasAutoFitRef.current = true;
+    }
+  }, [viewportSize.w, viewportSize.h]);
+
+  // Selected node's uplink path to SRC
+  const { pathNodes, pathLinks } = useMemo(() => {
+    const pNodes = new Set<string>();
+    const pLinks = new Set<string>();
+    if (!selectedNodeId || !snapshot.nodes[selectedNodeId]) {
+      return { pathNodes: pNodes, pathLinks: pLinks };
+    }
+    let cur: string | null = selectedNodeId;
+    while (cur && !pNodes.has(cur)) {
+      pNodes.add(cur);
+      const parentId: string | null = snapshot.nodes[cur]?.uplinkParent ?? null;
+      if (parentId && snapshot.nodes[parentId]) {
+        pLinks.add([cur, parentId].sort().join('::'));
+      }
+      cur = parentId;
+    }
+    return { pathNodes: pNodes, pathLinks: pLinks };
+  }, [selectedNodeId, snapshot.nodes]);
+
+  const rfLinks = useMemo(() => {
+    const seen = new Set<string>();
+    const list: Array<{ a: string; b: string; key: string; rssi: number; broken: boolean }> = [];
+    for (const n of nodes) {
+      for (const [nbr, rssi] of Object.entries(n.rfRssi)) {
+        if (!snapshot.nodes[nbr]) continue;
+        const key = [n.nodeId, nbr].sort().join('::');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const broken =
+          n.brokenLinks.includes(nbr) || snapshot.nodes[nbr].brokenLinks.includes(n.nodeId);
+        list.push({ a: n.nodeId, b: nbr, key, rssi, broken });
+      }
+    }
+    return list;
+  }, [nodes, snapshot.nodes]);
+
+  const clampZoom = (z: number) => Math.max(0.45, Math.min(2.6, z));
 
   const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
     e.preventDefault();
@@ -71,8 +277,8 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
     if (nextZoom === zoom || !svgRef.current) return;
 
     const rect = svgRef.current.getBoundingClientRect();
-    const cx = ((e.clientX - rect.left) / rect.width) * VIEW_W;
-    const cy = ((e.clientY - rect.top) / rect.height) * VIEW_H;
+    const cx = e.clientX - rect.left;
+    const cy = e.clientY - rect.top;
     const ratio = nextZoom / zoom;
 
     setPan((prev) => ({
@@ -84,6 +290,8 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
 
   const handleCanvasMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
     if (e.button !== 0 && e.button !== 1) return;
+    e.preventDefault();
+    setHelpOpen(false);
     dragRef.current = {
       mode: 'pan',
       moved: false,
@@ -101,7 +309,9 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
     curY: number
   ) => {
     if (e.button !== 0) return;
+    e.preventDefault();
     e.stopPropagation();
+    setHelpOpen(false);
     onSelectNode(nodeId);
     dragRef.current = {
       mode: 'node',
@@ -115,28 +325,25 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
   };
 
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (dragRef.current.mode === 'none' || !svgRef.current) return;
+    if (dragRef.current.mode === 'none') return;
     const dxPx = e.clientX - dragRef.current.startX;
     const dyPx = e.clientY - dragRef.current.startY;
     if (Math.hypot(dxPx, dyPx) > 4) {
       dragRef.current.moved = true;
     }
-    const rect = svgRef.current.getBoundingClientRect();
-    const scaleX = VIEW_W / rect.width;
-    const scaleY = VIEW_H / rect.height;
 
     if (dragRef.current.mode === 'pan') {
       setPan({
-        x: dragRef.current.origX + dxPx * scaleX,
-        y: dragRef.current.origY + dyPx * scaleY,
+        x: dragRef.current.origX + dxPx,
+        y: dragRef.current.origY + dyPx,
       });
     } else if (dragRef.current.mode === 'node' && dragRef.current.nodeId) {
       const targetId = dragRef.current.nodeId;
       setCustomPos((prev) => ({
         ...prev,
         [targetId]: {
-          x: dragRef.current.origX + (dxPx * scaleX) / zoom,
-          y: dragRef.current.origY + (dyPx * scaleY) / zoom,
+          x: dragRef.current.origX + dxPx / zoom,
+          y: dragRef.current.origY + dyPx / zoom,
         },
       }));
     }
@@ -147,125 +354,124 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
     dragRef.current.nodeId = undefined;
   };
 
-  const resetCamera = () => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+  const localMousePos = (e: React.MouseEvent) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0 };
+    return {
+      x: Math.min(rect.width - 190, Math.max(12, e.clientX - rect.left + 14)),
+      y: Math.min(rect.height - 96, Math.max(12, e.clientY - rect.top + 14)),
+    };
   };
-
-  const resetLayout = () => {
-    setCustomPos({});
-  };
-
-  const nodes = Object.values(snapshot.nodes);
-  const reachedSet = useMemo(() => new Set(snapshot.reachedIds), [snapshot.reachedIds]);
-  const apSet = useMemo(
-    () => new Set(snapshot.audit.articulationPoints),
-    [snapshot.audit.articulationPoints]
-  );
-
-  // Compute non-overlapping SVG coordinates per depth tier, overridden by manual drags
-  const coords = useMemo(() => {
-    const map: Record<string, { x: number; y: number }> = {};
-    const byDepth: Record<number, MeshNode[]> = {};
-    for (const n of nodes) {
-      const d = Math.max(0, Math.min(3, n.depth));
-      if (!byDepth[d]) byDepth[d] = [];
-      byDepth[d].push(n);
-    }
-
-    const minSpacing = 128;
-    const leftBound = 168;
-    const rightBound = VIEW_W - 68;
-
-    for (const [dStr, tier] of Object.entries(byDepth)) {
-      const d = Number(dStr);
-      const sorted = [...tier].sort((a, b) => a.xHint - b.xHint || a.nodeId.localeCompare(b.nodeId));
-      const rawXs = sorted.map((n) => leftBound + (n.xHint / 100) * (rightBound - leftBound));
-
-      // Forward pass: push overlapping neighbors apart
-      for (let i = 1; i < rawXs.length; i++) {
-        if (rawXs[i] - rawXs[i - 1] < minSpacing) {
-          rawXs[i] = rawXs[i - 1] + minSpacing;
-        }
-      }
-      // Backward pass: keep within rightBound if possible
-      const overflow = rawXs[rawXs.length - 1] - rightBound;
-      if (overflow > 0) {
-        for (let i = rawXs.length - 1; i >= 0; i--) {
-          rawXs[i] -= overflow;
-          if (i > 0 && rawXs[i] - rawXs[i - 1] < minSpacing) {
-            rawXs[i - 1] = rawXs[i] - minSpacing;
-          }
-        }
-      }
-
-      sorted.forEach((n, idx) => {
-        const autoPos = {
-          x: Math.max(leftBound, rawXs[idx]),
-          y: DEPTH_Y[d] ?? 472,
-        };
-        map[n.nodeId] = customPos[n.nodeId] ?? autoPos;
-      });
-    }
-    return map;
-  }, [nodes, customPos]);
-
-  // Unique undirected RF links
-  const rfLinks = useMemo(() => {
-    const seen = new Set<string>();
-    const list: Array<{ a: string; b: string; rssi: number; broken: boolean }> = [];
-    for (const n of nodes) {
-      for (const [nbr, rssi] of Object.entries(n.rfRssi)) {
-        if (!snapshot.nodes[nbr]) continue;
-        const key = [n.nodeId, nbr].sort().join('::');
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const broken =
-          n.brokenLinks.includes(nbr) || snapshot.nodes[nbr].brokenLinks.includes(n.nodeId);
-        list.push({ a: n.nodeId, b: nbr, rssi, broken });
-      }
-    }
-    return list;
-  }, [nodes, snapshot.nodes]);
 
   return (
-    <div className="canvas-viewport">
-      {/* Camera Zoom/Pan HUD */}
+    <div ref={containerRef} className="canvas-viewport">
+      {/* Compact Floating Zoom Toolbar */}
       <div className="camera-hud">
         <button
-          className="ctrl-btn"
+          className="hud-btn"
           onClick={() => setZoom((z) => clampZoom(z * 1.18))}
-          title="Zoom In"
+          title="Zoom in"
         >
           +
         </button>
-        <span className="mono" style={{ fontSize: 10, minWidth: 38, textAlign: 'center', color: 'var(--text-secondary)' }}>
-          {Math.round(zoom * 100)}%
-        </span>
+        <span className="hud-zoom-readout">{Math.round(zoom * 100)}%</span>
         <button
-          className="ctrl-btn"
+          className="hud-btn"
           onClick={() => setZoom((z) => clampZoom(z / 1.18))}
-          title="Zoom Out"
+          title="Zoom out"
         >
           −
         </button>
-        <button className="ctrl-btn" onClick={resetCamera} title="Reset Camera">
+        <button className="hud-btn" onClick={fitTreeToCanvas} title="Fit topology">
           Fit
         </button>
         {Object.keys(customPos).length > 0 && (
-          <button className="ctrl-btn" onClick={resetLayout} title="Snap Nodes Back to Depth Grid">
-            Auto-Align
+          <button
+            className="hud-btn active"
+            onClick={() => setCustomPos({})}
+            title="Reset node positions"
+          >
+            Auto-align
           </button>
         )}
+        <button
+          className={`hud-btn ${helpOpen ? 'active' : ''}`}
+          onClick={() => setHelpOpen((v) => !v)}
+          title="Canvas controls"
+        >
+          ?
+        </button>
       </div>
+
+      {/* Interaction Help Popover */}
+      {helpOpen && (
+        <div className="help-popover">
+          <div style={{ fontWeight: 600, marginBottom: 4 }}>Topology controls</div>
+          <ul>
+            <li>Click a node to inspect and highlight its uplink path</li>
+            <li>Drag any node to reposition it freely</li>
+            <li>Drag empty space to pan, scroll to zoom</li>
+            <li>Click any link or dBm pill to cut or heal it</li>
+          </ul>
+        </div>
+      )}
+
+      {/* Hover Tooltip */}
+      {tooltip && (
+        <div className="canvas-tooltip" style={{ left: tooltip.x, top: tooltip.y }}>
+          {tooltip.kind === 'node' ? (
+            <>
+              <div className="tooltip-title">{tooltip.node.nodeId}</div>
+              <div className="tooltip-row">
+                <span>Depth</span>
+                <span className="mono">{tooltip.node.depth}</span>
+              </div>
+              <div className="tooltip-row">
+                <span>Parent</span>
+                <span className="mono">{tooltip.node.uplinkParent ?? 'None'}</span>
+              </div>
+              <div className="tooltip-row">
+                <span>RSSI</span>
+                <span className="mono">
+                  {tooltip.uplinkRssi !== undefined ? `${tooltip.uplinkRssi} dBm` : '—'}
+                </span>
+              </div>
+              <div className="tooltip-row">
+                <span>PDR</span>
+                <span className="mono">{Math.round(tooltip.node.pdr * 100)}%</span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="tooltip-title">
+                {tooltip.a} ↔ {tooltip.b}
+              </div>
+              <div className="tooltip-row">
+                <span>RSSI</span>
+                <span className="mono">{tooltip.rssi} dBm</span>
+              </div>
+              <div className="tooltip-row">
+                <span>Parent depth</span>
+                <span className="mono">{tooltip.parentDepth}</span>
+              </div>
+              <div className="tooltip-row">
+                <span>PDR</span>
+                <span className="mono">{Math.round(tooltip.pdr * 100)}%</span>
+              </div>
+              <div className="tooltip-row">
+                <span>Status</span>
+                <span className="mono">{tooltip.broken ? 'Cut' : 'Active'}</span>
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
       <svg
         ref={svgRef}
-        viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
-        preserveAspectRatio="xMidYMid meet"
+        width={viewportSize.w}
+        height={viewportSize.h}
         style={{
-          width: '100%',
-          height: '100%',
           display: 'block',
           cursor: dragRef.current.mode === 'pan' ? 'grabbing' : 'grab',
         }}
@@ -273,375 +479,370 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
         onMouseDown={handleCanvasMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={endDrag}
-        onMouseLeave={endDrag}
+        onMouseLeave={() => {
+          endDrag();
+          setTooltip(null);
+        }}
       >
-        <defs>
-          <marker
-            id="arrow-cyan"
-            viewBox="0 0 10 10"
-            refX="8"
-            refY="5"
-            markerWidth="5"
-            markerHeight="5"
-            orient="auto-start-reverse"
-          >
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="#22D3EE" />
-          </marker>
-          <marker
-            id="arrow-amber"
-            viewBox="0 0 10 10"
-            refX="8"
-            refY="5"
-            markerWidth="5"
-            markerHeight="5"
-            orient="auto-start-reverse"
-          >
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="#F59E0B" />
-          </marker>
-        </defs>
-
         <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+          {/* Depth Tier Guides */}
+          {DEPTH_LABELS.map(({ depth, title }) => {
+            const y = DEPTH_Y[depth];
+            return (
+              <g key={depth}>
+                <line
+                  x1={10}
+                  y1={y - 52}
+                  x2={BASE_W - 20}
+                  y2={y - 52}
+                  stroke="var(--border)"
+                  strokeWidth={1}
+                  strokeOpacity={0.5}
+                />
+                <text
+                  x={14}
+                  y={y - 4}
+                  fill="var(--text)"
+                  fontSize={12}
+                  fontWeight={600}
+                  fontFamily="var(--font-sans)"
+                >
+                  {title}
+                </text>
+                <text
+                  x={14}
+                  y={y + 13}
+                  fill="var(--text-muted)"
+                  fontSize={12}
+                  fontFamily="var(--font-mono)"
+                >
+                  +{depthBonus(depth)}
+                </text>
+              </g>
+            );
+          })}
 
-        {/* Depth Rank Bands */}
-        {DEPTH_LABELS.map(({ depth, title }) => {
-          const y = DEPTH_Y[depth];
-          return (
-            <g key={depth}>
-              <line
-                x1={0}
-                y1={y - 54}
-                x2={VIEW_W}
-                y2={y - 54}
-                stroke="#1E242B"
-                strokeWidth={1}
-                strokeDasharray="3 5"
-              />
-              <rect
-                x={10}
-                y={y - 22}
-                width={94}
-                height={44}
-                fill="#111418"
-                stroke="#1E242B"
-                strokeWidth={1}
-              />
-              <text
-                x={18}
-                y={y - 5}
-                fill="#8B949E"
-                fontSize={9.5}
-                fontFamily="IBM Plex Mono, monospace"
-                fontWeight={600}
+          {/* RF Links Layer */}
+          {rfLinks.map(({ a, b, key, rssi, broken }) => {
+            const pa = coords[a];
+            const pb = coords[b];
+            if (!pa || !pb) return null;
+
+            const na = snapshot.nodes[a];
+            const nb = snapshot.nodes[b];
+            const isActiveUplink =
+              (na.uplinkParent === b && na.alive && nb.alive) ||
+              (nb.uplinkParent === a && na.alive && nb.alive);
+            const onSelectedPath = pathLinks.has(key);
+
+            const mx = (pa.x + pb.x) / 2;
+            const my = (pa.y + pb.y) / 2;
+
+            let stroke = 'var(--border)';
+            let strokeWidth = 1.2;
+            let dash: string | undefined = '3 4';
+            let baseOpacity = 0.55;
+            let animatePacket = false;
+            let packetFrom = pa;
+            let packetTo = pb;
+
+            if (broken) {
+              stroke = 'var(--fault)';
+              strokeWidth = 1.8;
+              dash = '5 4';
+              baseOpacity = 0.95;
+            } else if (isActiveUplink) {
+              const childNode = na.uplinkParent === b ? na : nb;
+              const parentNode = na.uplinkParent === b ? nb : na;
+              packetFrom = coords[childNode.nodeId];
+              packetTo = coords[parentNode.nodeId];
+
+              if (childNode.state === 'BRIDGED' || childNode.state === 'ISOLATED_LOCAL') {
+                stroke = 'var(--warn)';
+                strokeWidth = 2;
+                dash = '5 4';
+                baseOpacity = 0.95;
+                animatePacket = childNode.state === 'BRIDGED';
+              } else {
+                stroke = reachedSet.has(childNode.nodeId) ? 'var(--ok)' : 'var(--text-muted)';
+                strokeWidth = onSelectedPath ? 2.6 : 2;
+                dash = undefined;
+                baseOpacity = 0.95;
+                animatePacket = reachedSet.has(childNode.nodeId);
+              }
+            }
+
+            const dimmed = selectedNodeId && !onSelectedPath && !broken ? 0.35 : baseOpacity;
+            const childForTip = na.uplinkParent === b ? na : nb;
+            const parentForTip = na.uplinkParent === b ? nb : na;
+
+            return (
+              <g
+                key={key}
+                style={{ cursor: 'pointer' }}
+                opacity={dimmed}
+                onClick={() => {
+                  if (!dragRef.current.moved) onToggleLink(a, b);
+                }}
+                onMouseEnter={(e) => {
+                  const pos = localMousePos(e);
+                  setTooltip({
+                    kind: 'link',
+                    x: pos.x,
+                    y: pos.y,
+                    a,
+                    b,
+                    rssi,
+                    broken,
+                    parentDepth: parentForTip.depth,
+                    pdr: childForTip.pdr,
+                  });
+                }}
+                onMouseLeave={() => setTooltip(null)}
               >
-                {title}
-              </text>
-              <text
-                x={18}
-                y={y + 11}
-                fill="#22D3EE"
-                fontSize={9}
-                fontFamily="IBM Plex Mono, monospace"
-              >
-                bonus: {depthBonus(depth)}
-              </text>
-            </g>
-          );
-        })}
-
-        {/* RF Links Layer */}
-        {rfLinks.map(({ a, b, rssi, broken }) => {
-          const pa = coords[a];
-          const pb = coords[b];
-          if (!pa || !pb) return null;
-
-          const na = snapshot.nodes[a];
-          const nb = snapshot.nodes[b];
-          const isActiveUplink =
-            (na.uplinkParent === b && na.alive && nb.alive) ||
-            (nb.uplinkParent === a && na.alive && nb.alive);
-          const touchesSelected = a === selectedNodeId || b === selectedNodeId;
-
-          const mx = (pa.x + pb.x) / 2;
-          const my = (pa.y + pb.y) / 2;
-
-          let stroke = '#232B35';
-          let strokeWidth = 1;
-          let dash: string | undefined = '4 4';
-          let opacity = touchesSelected ? 0.85 : 0.4;
-
-          if (broken) {
-            stroke = '#EF4444';
-            strokeWidth = 1.5;
-            dash = '5 4';
-            opacity = 0.85;
-          } else if (isActiveUplink) {
-            const childNode = na.uplinkParent === b ? na : nb;
-            if (childNode.state === 'BRIDGED') stroke = '#F59E0B';
-            else if (childNode.state === 'ISOLATED_LOCAL') stroke = '#A78BFA';
-            else stroke = reachedSet.has(childNode.nodeId) ? '#22D3EE' : '#56606B';
-            strokeWidth = 2.2;
-            dash = undefined;
-            opacity = 0.95;
-          } else if (touchesSelected) {
-            stroke = '#475569';
-            strokeWidth = 1.3;
-          }
-
-          return (
-            <g
-              key={`${a}-${b}`}
-              style={{ cursor: 'pointer' }}
-              onClick={() => {
-                if (!dragRef.current.moved) onToggleLink(a, b);
-              }}
-            >
-              {/* Invisible wider hit target */}
-              <line x1={pa.x} y1={pa.y} x2={pb.x} y2={pb.y} stroke="transparent" strokeWidth={12} />
-              <line
-                x1={pa.x}
-                y1={pa.y}
-                x2={pb.x}
-                y2={pb.y}
-                stroke={stroke}
-                strokeWidth={strokeWidth}
-                strokeDasharray={dash}
-                opacity={opacity}
-              />
-
-              {/* Animated packet flow on healthy active uplinks */}
-              {isActiveUplink && !broken && (
+                <line
+                  x1={pa.x}
+                  y1={pa.y}
+                  x2={pb.x}
+                  y2={pb.y}
+                  stroke="transparent"
+                  strokeWidth={14}
+                />
                 <line
                   x1={pa.x}
                   y1={pa.y}
                   x2={pb.x}
                   y2={pb.y}
                   stroke={stroke}
-                  strokeWidth={2}
-                  opacity={0.75}
-                  className="rf-flow-line"
+                  strokeWidth={strokeWidth}
+                  strokeDasharray={dash}
                 />
-              )}
 
-              {/* RSSI or Broken Badge */}
-              {(isActiveUplink || touchesSelected || broken) && (
-                <g transform={`translate(${mx}, ${my})`}>
-                  <rect
-                    x={-22}
-                    y={-9}
-                    width={44}
-                    height={16}
-                    fill="#0B0D0F"
-                    stroke={broken ? '#EF4444' : '#1E242B'}
-                    strokeWidth={1}
-                  />
-                  <text
-                    x={0}
-                    y={2.5}
-                    textAnchor="middle"
-                    fill={broken ? '#EF4444' : '#8B949E'}
-                    fontSize={8.5}
-                    fontFamily="IBM Plex Mono, monospace"
-                  >
-                    {broken ? '× CUT' : `${rssi}dBm`}
-                  </text>
-                </g>
-              )}
-            </g>
-          );
-        })}
+                {/* Travelling packet dot on active uplinks */}
+                {animatePacket && !reducedMotion && (
+                  <circle r={3.2} fill={stroke} className="packet-dot">
+                    <animateMotion
+                      key={`${key}-${snapshot.tick}`}
+                      dur="1.6s"
+                      repeatCount="indefinite"
+                      path={`M ${packetFrom.x} ${packetFrom.y} L ${packetTo.x} ${packetTo.y}`}
+                    />
+                  </circle>
+                )}
 
-        {/* Nodes Layer */}
-        {nodes.map((node) => {
-          const pos = coords[node.nodeId];
-          if (!pos) return null;
-          const isSelected = node.nodeId === selectedNodeId;
-          const color = stateColor(node);
-          const isAp = apSet.has(node.nodeId);
-          const w = node.role === 'SOURCE' ? 128 : 118;
-          const h = 60;
-
-          return (
-            <g
-              key={node.nodeId}
-              transform={`translate(${pos.x - w / 2}, ${pos.y - h / 2})`}
-              style={{ cursor: 'move' }}
-              onMouseDown={(e) => handleNodeMouseDown(e, node.nodeId, pos.x, pos.y)}
-            >
-              {/* Selection Reticle */}
-              {isSelected && (
-                <rect
-                  x={-4}
-                  y={-4}
-                  width={w + 8}
-                  height={h + 8}
-                  fill="none"
-                  stroke="#22D3EE"
-                  strokeWidth={1}
-                  strokeDasharray="4 2"
-                />
-              )}
-
-              {/* Node Body */}
-              <rect
-                x={0}
-                y={0}
-                width={w}
-                height={h}
-                fill={node.alive ? '#111418' : '#160D10'}
-                stroke={isSelected ? '#22D3EE' : color}
-                strokeWidth={isSelected ? 1.6 : 1.1}
-                opacity={node.alive ? 1 : 0.65}
-              />
-
-              {/* Left Status Accent Bar */}
-              <rect x={0} y={0} width={4} height={h} fill={color} />
-
-              {/* Node ID & Depth */}
-              <text
-                x={11}
-                y={16}
-                fill={node.alive ? '#E6EDF3' : '#EF4444'}
-                fontSize={11}
-                fontWeight={600}
-                fontFamily="IBM Plex Mono, monospace"
-              >
-                {node.nodeId}
-              </text>
-              <text
-                x={w - 7}
-                y={16}
-                textAnchor="end"
-                fill="#8B949E"
-                fontSize={9.5}
-                fontFamily="IBM Plex Mono, monospace"
-              >
-                d={node.depth}
-              </text>
-
-              {/* Role & State */}
-              <text
-                x={11}
-                y={31}
-                fill="#8B949E"
-                fontSize={8.5}
-                fontFamily="IBM Plex Mono, monospace"
-              >
-                {node.role === 'CHILD_RX'
-                  ? 'RX-ONLY'
-                  : node.role === 'CHILD_BIDIR'
-                  ? 'TX/RX'
-                  : node.role}
-              </text>
-
-              <text
-                x={w - 7}
-                y={31}
-                textAnchor="end"
-                fill={color}
-                fontSize={8.5}
-                fontWeight={600}
-                fontFamily="IBM Plex Mono, monospace"
-              >
-                {node.state}
-              </text>
-
-              {/* Bottom Telemetry Strip: CB / BUF */}
-              <text
-                x={11}
-                y={42}
-                fill="#56606B"
-                fontSize={8}
-                fontFamily="IBM Plex Mono, monospace"
-              >
-                e={node.epoch}
-                {node.cb.state !== 'CLOSED' ? ` · CB:${node.cb.state}` : ''}
-                {node.localBufferCount > 0 ? ` · BUF:${node.localBufferCount}` : ''}
-              </text>
-
-              {/* Error % and Delay % on every node */}
-              {(() => {
-                const errPct = node.alive ? Math.round(node.errorRate * 100) : 100;
-                const delayPct =
-                  node.delayPct ??
-                  (node.alive
-                    ? Math.min(
-                        100,
-                        node.depth * 12 +
-                          (node.state === 'BRIDGED' ? 15 : 0) +
-                          Math.round(node.errorRate * 40)
-                      )
-                    : 100);
-                return (
-                  <g>
+                {(isActiveUplink || onSelectedPath || broken) && (
+                  <g transform={`translate(${mx}, ${my})`}>
+                    <rect
+                      x={-26}
+                      y={-10}
+                      width={52}
+                      height={20}
+                      rx={4}
+                      fill="var(--panel)"
+                      stroke={broken ? 'var(--fault)' : onSelectedPath ? 'var(--accent)' : 'var(--border)'}
+                      strokeWidth={1}
+                    />
                     <text
-                      x={11}
-                      y={54}
-                      fill={errPct > 20 ? '#EF4444' : errPct > 0 ? '#F59E0B' : '#94A3B8'}
-                      fontSize={8}
-                      fontWeight={600}
-                      fontFamily="IBM Plex Mono, monospace"
+                      x={0}
+                      y={4}
+                      textAnchor="middle"
+                      fill={broken ? 'var(--fault)' : 'var(--text)'}
+                      fontSize={12}
+                      fontFamily="var(--font-mono)"
                     >
-                      ERR:{errPct}%
-                    </text>
-                    <text
-                      x={w - 7}
-                      y={54}
-                      textAnchor="end"
-                      fill={delayPct >= 50 ? '#EF4444' : delayPct >= 25 ? '#F59E0B' : '#22D3EE'}
-                      fontSize={8}
-                      fontWeight={600}
-                      fontFamily="IBM Plex Mono, monospace"
-                    >
-                      DLY:{delayPct}%
+                      {broken ? 'Cut' : `${rssi}`}
                     </text>
                   </g>
-                );
-              })()}
+                )}
+              </g>
+            );
+          })}
 
-              {/* Tarjan Articulation Point Badge */}
-              {isAp && (
-                <g transform={`translate(${w - 22}, -8)`}>
-                  <rect width={22} height={13} fill="#F59E0B" />
-                  <text
-                    x={11}
-                    y={9.5}
-                    textAnchor="middle"
-                    fill="#0B0D0F"
-                    fontSize={8}
-                    fontWeight={700}
-                    fontFamily="IBM Plex Mono, monospace"
-                  >
-                    AP
-                  </text>
-                </g>
-              )}
-            </g>
-          );
-        })}
+          {/* Nodes Layer */}
+          {nodes.map((node) => {
+            const pos = coords[node.nodeId];
+            if (!pos) return null;
+            const isSelected = node.nodeId === selectedNodeId;
+            const onSelectedPath = pathNodes.has(node.nodeId);
+            const vis = getNodeVisual(node);
+            const isAp = apSet.has(node.nodeId);
+            const opacity = selectedNodeId && !onSelectedPath ? 0.35 : 1;
+            const parentNode = node.uplinkParent ? snapshot.nodes[node.uplinkParent] : undefined;
+            const uplinkRssi = parentNode ? parentNode.rfRssi[node.nodeId] : undefined;
+
+            return (
+              <g
+                key={node.nodeId}
+                transform={`translate(${pos.x - NODE_W / 2}, ${pos.y - NODE_H / 2})`}
+                style={{ cursor: 'move' }}
+                opacity={opacity}
+                onMouseDown={(e) => handleNodeMouseDown(e, node.nodeId, pos.x, pos.y)}
+                onMouseEnter={(e) => {
+                  const tp = localMousePos(e);
+                  setTooltip({
+                    kind: 'node',
+                    x: tp.x,
+                    y: tp.y,
+                    node,
+                    uplinkRssi,
+                  });
+                }}
+                onMouseLeave={() => setTooltip(null)}
+              >
+                {isSelected && (
+                  <rect
+                    x={-4}
+                    y={-4}
+                    width={NODE_W + 8}
+                    height={NODE_H + 8}
+                    rx={11}
+                    fill="none"
+                    stroke="var(--accent)"
+                    strokeWidth={2}
+                    className="selection-ring"
+                  />
+                )}
+
+                <rect
+                  x={0}
+                  y={0}
+                  width={NODE_W}
+                  height={NODE_H}
+                  rx={8}
+                  fill={vis.fill}
+                  stroke={isSelected ? 'var(--accent)' : vis.border}
+                  strokeWidth={isSelected ? 2 : 1.4}
+                  strokeDasharray={vis.dashed ? '4 3' : undefined}
+                />
+
+                {/* Status Dot */}
+                <circle cx={14} cy={19} r={4} fill={vis.dot} />
+
+                {/* Node Name (>= 12px) */}
+                <text
+                  x={24}
+                  y={23}
+                  fill="var(--text)"
+                  fontSize={12.5}
+                  fontWeight={600}
+                  fontFamily="var(--font-mono)"
+                >
+                  {node.nodeId}
+                </text>
+
+                {/* Role & Depth */}
+                <text
+                  x={12}
+                  y={42}
+                  fill="var(--text-muted)"
+                  fontSize={12}
+                  fontFamily="var(--font-sans)"
+                >
+                  {node.role === 'CHILD_RX'
+                    ? 'RX only'
+                    : node.role === 'CHILD_BIDIR'
+                    ? 'Bidirectional'
+                    : node.role === 'SOURCE'
+                    ? 'Source'
+                    : 'Parent'}
+                </text>
+
+                <text
+                  x={NODE_W - 10}
+                  y={42}
+                  textAnchor="end"
+                  fill="var(--text-muted)"
+                  fontSize={12}
+                  fontFamily="var(--font-mono)"
+                >
+                  d{node.depth}
+                </text>
+
+                {/* Error % & Delay % */}
+                {(() => {
+                  const errPct = node.alive ? Math.round(node.errorRate * 100) : 100;
+                  const delayPct =
+                    node.delayPct ??
+                    (node.alive
+                      ? Math.min(
+                          100,
+                          node.depth * 12 +
+                            (node.state === 'BRIDGED' ? 15 : 0) +
+                            Math.round(node.errorRate * 40)
+                        )
+                      : 100);
+                  return (
+                    <g>
+                      <text
+                        x={12}
+                        y={56}
+                        fill={errPct > 20 ? 'var(--fault)' : errPct > 0 ? 'var(--warn)' : 'var(--text-muted)'}
+                        fontSize={12}
+                        fontFamily="var(--font-mono)"
+                      >
+                        E:{errPct}%
+                      </text>
+                      <text
+                        x={NODE_W - 10}
+                        y={56}
+                        textAnchor="end"
+                        fill={delayPct >= 50 ? 'var(--fault)' : delayPct >= 25 ? 'var(--warn)' : 'var(--text-muted)'}
+                        fontSize={12}
+                        fontFamily="var(--font-mono)"
+                      >
+                        D:{delayPct}%
+                      </text>
+                    </g>
+                  );
+                })()}
+
+                {/* Single Point of Failure Indicator */}
+                {isAp && (
+                  <g transform={`translate(${NODE_W - 28}, -9)`}>
+                    <rect
+                      width={32}
+                      height={16}
+                      rx={4}
+                      fill="var(--panel-raised)"
+                      stroke="var(--warn)"
+                      strokeWidth={1}
+                    />
+                    <text
+                      x={16}
+                      y={12}
+                      textAnchor="middle"
+                      fill="var(--warn)"
+                      fontSize={11}
+                      fontWeight={600}
+                      fontFamily="var(--font-sans)"
+                    >
+                      SPOF
+                    </text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
         </g>
       </svg>
 
-      {/* Canvas Legend */}
+      {/* Small Floating Key Bottom-Left */}
       <div className="canvas-legend">
         <div className="legend-item">
-          <span className="legend-swatch" style={{ background: '#22D3EE' }} />
-          <span>Active Uplink</span>
+          <span className="legend-line" style={{ background: 'var(--ok)' }} />
+          <span>Active uplink</span>
         </div>
         <div className="legend-item">
-          <span className="legend-swatch" style={{ background: '#F59E0B' }} />
-          <span>Bridged / Degraded</span>
+          <span className="legend-line dashed-amber" />
+          <span>Bridged / isolated</span>
         </div>
         <div className="legend-item">
-          <span className="legend-swatch" style={{ background: '#A78BFA' }} />
-          <span>Isolated Local Buffer</span>
+          <span className="legend-line dashed-red" />
+          <span>Dead / cut link</span>
         </div>
         <div className="legend-item">
-          <span className="legend-swatch" style={{ background: '#EF4444' }} />
-          <span>Dead / Cut Link (click link to toggle)</span>
-        </div>
-        <div className="legend-item">
-          <span style={{ color: '#F59E0B', fontWeight: 700 }}>AP</span>
-          <span>Tarjan Articulation Point</span>
+          <span style={{ color: 'var(--warn)', fontWeight: 600 }}>SPOF</span>
+          <span>Single point of failure</span>
         </div>
       </div>
     </div>

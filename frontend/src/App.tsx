@@ -12,11 +12,11 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { ContractModal } from './components/ContractModal';
 
 const SCENARIOS: Array<{ id: ScenarioId; label: string }> = [
-  { id: 'NOMINAL', label: 'Nominal (13 Nodes)' },
-  { id: 'S1_BRIDGE', label: '1. Uplink Bridge' },
-  { id: 'S2_SHORTCUT', label: '2. Shortcut Promote' },
-  { id: 'S3_CASCADE', label: '3. Cascade CB + Fence' },
-  { id: 'S4_ISOLATED', label: '4. Isolated Buffer' },
+  { id: 'NOMINAL', label: 'Nominal (13 nodes)' },
+  { id: 'S1_BRIDGE', label: '1. Uplink bridge' },
+  { id: 'S2_SHORTCUT', label: '2. Shortcut promote' },
+  { id: 'S3_CASCADE', label: '3. Cascade CB + fence' },
+  { id: 'S4_ISOLATED', label: '4. Isolated buffer' },
 ];
 
 export const App: React.FC = () => {
@@ -159,29 +159,50 @@ export const App: React.FC = () => {
 
   return (
     <div className="analyzer-shell">
-      {/* Top Instrument Bezel */}
+      {/* Top Identity & Status Header */}
       <header className="top-bezel">
         <div className="brand-block">
-          <div className="brand-mark">RF</div>
+          <svg
+            width="28"
+            height="28"
+            viewBox="0 0 28 28"
+            fill="none"
+            aria-hidden="true"
+            style={{ flexShrink: 0 }}
+          >
+            <rect
+              x="1"
+              y="1"
+              width="26"
+              height="26"
+              rx="6"
+              fill="var(--panel-raised)"
+              stroke="var(--border)"
+            />
+            <line x1="14" y1="8" x2="8.5" y2="19" stroke="var(--accent)" strokeWidth="1.6" />
+            <line x1="14" y1="8" x2="19.5" y2="19" stroke="var(--accent)" strokeWidth="1.6" />
+            <line x1="8.5" y1="19" x2="19.5" y2="19" stroke="var(--border)" strokeWidth="1.4" />
+            <circle cx="14" cy="8" r="2.6" fill="var(--accent)" />
+            <circle cx="8.5" cy="19" r="2.3" fill="var(--ok)" />
+            <circle cx="19.5" cy="19" r="2.3" fill="var(--ok)" />
+          </svg>
           <div>
-            <div className="brand-title">RFID-MESH v4 // SPECTRUM &amp; TREE ANALYZER</div>
-            <div className="brand-sub">
-              DEPTH-AWARE ACTIVE-ACTIVE · S(p) HYSTERESIS · ZERO DUMMY NODES
-            </div>
+            <div className="brand-title">FateSplit</div>
+            <div className="brand-sub">RFID mesh network monitor</div>
           </div>
         </div>
 
         <div className="telemetry-strip">
           <div className="telem-pill">
             <span className="telem-label">Tick</span>
-            <span className="telem-val cyan">{String(snapshot.tick).padStart(3, '0')}</span>
+            <span className="telem-val accent">{String(snapshot.tick).padStart(3, '0')}</span>
           </div>
           <div className="telem-pill">
             <span className="telem-label">Nodes</span>
             <span className="telem-val">{nodeCount}</span>
           </div>
           <div className="telem-pill">
-            <span className="telem-label">Ops Children</span>
+            <span className="telem-label">Operational</span>
             <span
               className={`telem-val ${
                 opPct === 100 ? 'ok' : opPct >= 50 ? 'warn' : 'crit'
@@ -201,7 +222,7 @@ export const App: React.FC = () => {
             </span>
           </div>
           <div className="telem-pill">
-            <span className="telem-label">Articulation Pts</span>
+            <span className="telem-label">SPOF</span>
             <span className="telem-val warn">
               {snapshot.audit.articulationPoints.length}
             </span>
@@ -209,18 +230,20 @@ export const App: React.FC = () => {
         </div>
 
         <div className="mode-cluster">
-          <button
-            className={`seg-btn ${mode === 'LOCAL_TS' ? 'active' : ''}`}
-            onClick={() => handleModeSwitch('LOCAL_TS')}
-          >
-            LOCAL TS SIM
-          </button>
-          <button
-            className={`seg-btn ${mode === 'LIVE_WS' ? 'active' : ''}`}
-            onClick={() => handleModeSwitch('LIVE_WS')}
-          >
-            LIVE WS
-          </button>
+          <div className="segmented-group">
+            <button
+              className={`seg-btn ${mode === 'LOCAL_TS' ? 'active' : ''}`}
+              onClick={() => handleModeSwitch('LOCAL_TS')}
+            >
+              Local sim
+            </button>
+            <button
+              className={`seg-btn ${mode === 'LIVE_WS' ? 'active' : ''}`}
+              onClick={() => handleModeSwitch('LIVE_WS')}
+            >
+              Live WS
+            </button>
+          </div>
           {mode === 'LIVE_WS' && (
             <>
               <input
@@ -244,48 +267,50 @@ export const App: React.FC = () => {
               />
             </>
           )}
-          <button className="seg-btn" onClick={() => setContractOpen(true)}>
-            API Contract
+          <button className="ctrl-btn" onClick={() => setContractOpen(true)}>
+            API contract
           </button>
         </div>
       </header>
 
-      {/* Scenario & Control Bar */}
+      {/* Scenario & Transport Bar */}
       <div className="control-bar">
         <div className="scenario-group">
           <span className="bar-label">Scenarios</span>
-          {SCENARIOS.map((sc) => (
-            <button
-              key={sc.id}
-              className={`ctrl-btn ${activeScenario === sc.id ? 'active' : ''}`}
-              onClick={() => dispatchCommand({ action: 'run_scenario', scenario: sc.id })}
-            >
-              {sc.label}
-            </button>
-          ))}
+          <div className="scenario-strip">
+            {SCENARIOS.map((sc) => (
+              <button
+                key={sc.id}
+                className={`scenario-btn ${activeScenario === sc.id ? 'active' : ''}`}
+                onClick={() => dispatchCommand({ action: 'run_scenario', scenario: sc.id })}
+              >
+                {sc.label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        <div className="action-group">
+        <div className="transport-cluster">
           <button
-            className="ctrl-btn primary"
+            className="transport-btn primary"
             onClick={() => dispatchCommand({ action: 'step_tick' })}
           >
-            Step Tick
+            Step tick
           </button>
           <button
-            className={`ctrl-btn ${autoRun ? 'active' : ''}`}
+            className={`transport-btn ${autoRun ? 'active' : ''}`}
             onClick={() => setAutoRun((v) => !v)}
           >
-            {autoRun ? 'Pause Auto' : 'Auto-Run'}
+            {autoRun ? 'Pause auto' : 'Auto-run'}
           </button>
           <button
-            className="ctrl-btn"
+            className="transport-btn"
             onClick={() => dispatchCommand({ action: 'compress_depth' })}
           >
-            Compress Depth
+            Compress depth
           </button>
           <button
-            className="ctrl-btn"
+            className="transport-btn"
             onClick={() => dispatchCommand({ action: 'reset' })}
           >
             Reset
@@ -312,50 +337,48 @@ export const App: React.FC = () => {
         onToggleUplink={(a, b) => dispatchCommand({ action: 'toggle_link', a, b })}
       />
 
-      {/* Bottom Dock: Structural Audit + Protocol Event Stream */}
+      {/* Bottom Dock: Structural Audit + Event Stream */}
       <section className="bottom-dock">
         <div className="audit-panel">
           <div className="section-hdr" style={{ marginBottom: 6 }}>
-            <span className="section-title">STRUCTURAL AUDIT (TARJAN + BFS)</span>
+            <span className="section-title">Structural audit</span>
           </div>
-          <div className="mono" style={{ fontSize: 10.5, display: 'grid', gap: 4 }}>
-            <div>
-              <span style={{ color: 'var(--text-muted)' }}>ARTICULATION: </span>
-              <span style={{ color: 'var(--amber)' }}>
-                {snapshot.audit.articulationPoints.length > 0
-                  ? snapshot.audit.articulationPoints.join(', ')
-                  : 'NONE'}
-              </span>
-            </div>
-            <div>
-              <span style={{ color: 'var(--text-muted)' }}>ISOLATES: </span>
-              <span
-                style={{
-                  color:
-                    snapshot.audit.isolates.length > 0
-                      ? 'var(--crimson)'
-                      : 'var(--emerald)',
-                }}
-              >
-                {snapshot.audit.isolates.length > 0
-                  ? snapshot.audit.isolates.join(', ')
-                  : 'NONE'}
-              </span>
-            </div>
-            <div>
-              <span style={{ color: 'var(--text-muted)' }}>LEAVES: </span>
-              <span style={{ color: 'var(--text-secondary)' }}>
-                {snapshot.audit.leaves.join(', ') || 'NONE'}
-              </span>
-            </div>
+          <div className="audit-row">
+            <span style={{ color: 'var(--text-muted)' }}>Single point of failure</span>
+            <span className="mono" style={{ color: 'var(--warn)', fontWeight: 600 }}>
+              {snapshot.audit.articulationPoints.length > 0
+                ? snapshot.audit.articulationPoints.join(', ')
+                : 'None'}
+            </span>
+          </div>
+          <div className="audit-row">
+            <span style={{ color: 'var(--text-muted)' }}>Isolates</span>
+            <span
+              className="mono"
+              style={{
+                color: snapshot.audit.isolates.length > 0 ? 'var(--fault)' : 'var(--ok)',
+              }}
+            >
+              {snapshot.audit.isolates.length > 0
+                ? snapshot.audit.isolates.join(', ')
+                : 'None'}
+            </span>
+          </div>
+          <div className="audit-row">
+            <span style={{ color: 'var(--text-muted)' }}>Leaves</span>
+            <span className="mono" style={{ color: 'var(--text)' }}>
+              {snapshot.audit.leaves.length > 0
+                ? snapshot.audit.leaves.join(', ')
+                : 'None'}
+            </span>
           </div>
         </div>
 
         <div className="log-panel">
           <div className="log-header">
-            <span className="section-title">PROTOCOL EVENT STREAM</span>
-            <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-              CLICK ANY NODE OR RF LINK TO INJECT FAULTS
+            <span className="section-title">Protocol event stream</span>
+            <span className="section-meta">
+              {snapshot.logs.length} events
             </span>
           </div>
           <div className="log-stream">
@@ -363,7 +386,7 @@ export const App: React.FC = () => {
               <div key={entry.id} className="log-line">
                 <span className="log-tick">t={String(entry.tick).padStart(3, '0')}</span>
                 <span className={`log-tag ${entry.severity}`}>[{entry.tag}]</span>
-                <span style={{ color: 'var(--text-primary)' }}>{entry.message}</span>
+                <span style={{ color: 'var(--text)' }}>{entry.message}</span>
               </div>
             ))}
           </div>
