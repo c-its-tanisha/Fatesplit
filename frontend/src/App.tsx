@@ -38,7 +38,7 @@ export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<MeshSnapshot>(() =>
     engineRef.current!.getSnapshot()
   );
-  const [selectedNodeId, setSelectedNodeId] = useState<string>('P_A_SUB');
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [activeScenario, setActiveScenario] = useState<ScenarioId>('NOMINAL');
   const [autoRun, setAutoRun] = useState<boolean>(false);
 
@@ -126,18 +126,20 @@ export const App: React.FC = () => {
     }
   };
 
-  const selectedNode = snapshot.nodes[selectedNodeId] ?? snapshot.nodes['SRC'];
+  const selectedNode = selectedNodeId ? snapshot.nodes[selectedNodeId] ?? null : null;
   const nodeCount = Object.keys(snapshot.nodes).length;
 
   const candidates = useMemo(() => {
+    if (!selectedNode) return [];
     if (mode === 'LIVE_WS') {
       inspectorEngineRef.current!.loadNodesFromSnapshot(snapshot.nodes);
       return inspectorEngineRef.current!.explainCandidates(selectedNode.nodeId);
     }
     return engineRef.current!.explainCandidates(selectedNode.nodeId);
-  }, [snapshot, selectedNode.nodeId, mode]);
+  }, [snapshot, selectedNode, mode]);
 
   const activeLoadRatio = useMemo(() => {
+    if (!selectedNode) return 0;
     const count = Object.values(snapshot.nodes).filter(
       (n) => n.alive && n.uplinkParent === selectedNode.nodeId
     ).length;
@@ -145,12 +147,13 @@ export const App: React.FC = () => {
   }, [snapshot.nodes, selectedNode]);
 
   const wireFrame = useMemo(() => {
+    if (!selectedNode) return null;
     if (mode === 'LIVE_WS') {
       inspectorEngineRef.current!.loadNodesFromSnapshot(snapshot.nodes);
       return inspectorEngineRef.current!.buildWireFramePreview(selectedNode.nodeId);
     }
     return engineRef.current!.buildWireFramePreview(selectedNode.nodeId);
-  }, [snapshot, selectedNode.nodeId, mode]);
+  }, [snapshot, selectedNode, mode]);
 
   const opPct =
     snapshot.totalChildren > 0
@@ -321,7 +324,7 @@ export const App: React.FC = () => {
       {/* Center RF Mesh Canvas */}
       <MeshCanvas
         snapshot={snapshot}
-        selectedNodeId={selectedNode.nodeId}
+        selectedNodeId={selectedNode?.nodeId ?? null}
         onSelectNode={setSelectedNodeId}
         onToggleLink={(a, b) => dispatchCommand({ action: 'toggle_link', a, b })}
       />

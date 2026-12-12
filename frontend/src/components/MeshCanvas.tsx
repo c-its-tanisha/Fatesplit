@@ -4,8 +4,8 @@ import { depthBonus } from '../sim/engine';
 
 interface MeshCanvasProps {
   snapshot: MeshSnapshot;
-  selectedNodeId: string;
-  onSelectNode: (nodeId: string) => void;
+  selectedNodeId: string | null;
+  onSelectNode: (nodeId: string | null) => void;
   onToggleLink: (a: string, b: string) => void;
 }
 
@@ -354,6 +354,13 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
     dragRef.current.nodeId = undefined;
   };
 
+  const handleCanvasClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (dragRef.current.moved) return;
+    if (e.target === svgRef.current) {
+      onSelectNode(null);
+    }
+  };
+
   const localMousePos = (e: React.MouseEvent) => {
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return { x: 0, y: 0 };
@@ -479,6 +486,7 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
         onMouseDown={handleCanvasMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={endDrag}
+        onClick={handleCanvasClick}
         onMouseLeave={() => {
           endDrag();
           setTooltip(null);
@@ -543,6 +551,7 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
             let dash: string | undefined = '3 4';
             let baseOpacity = 0.55;
             let animatePacket = false;
+            let packetMode: 'uplink' | 'rx_only' | 'bidir' = 'uplink';
             let packetFrom = pa;
             let packetTo = pb;
 
@@ -556,6 +565,14 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
               const parentNode = na.uplinkParent === b ? nb : na;
               packetFrom = coords[childNode.nodeId];
               packetTo = coords[parentNode.nodeId];
+
+              if (childNode.role === 'CHILD_RX') {
+                packetMode = 'rx_only';
+              } else if (childNode.role === 'CHILD_BIDIR') {
+                packetMode = 'bidir';
+              } else {
+                packetMode = 'uplink';
+              }
 
               if (childNode.state === 'BRIDGED' || childNode.state === 'ISOLATED_LOCAL') {
                 stroke = 'var(--warn)';
@@ -581,7 +598,8 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                 key={key}
                 style={{ cursor: 'pointer' }}
                 opacity={dimmed}
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   if (!dragRef.current.moved) onToggleLink(a, b);
                 }}
                 onMouseEnter={(e) => {
@@ -618,16 +636,31 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                   strokeDasharray={dash}
                 />
 
-                {/* Travelling packet dot on active uplinks */}
+                {/* Travelling packet dot(s) on active uplinks */}
                 {animatePacket && !reducedMotion && (
-                  <circle r={3.2} fill={stroke} className="packet-dot">
-                    <animateMotion
-                      key={`${key}-${snapshot.tick}`}
-                      dur="1.6s"
-                      repeatCount="indefinite"
-                      path={`M ${packetFrom.x} ${packetFrom.y} L ${packetTo.x} ${packetTo.y}`}
-                    />
-                  </circle>
+                  <>
+                    {(packetMode === 'uplink' || packetMode === 'bidir') && (
+                      <circle r={3.2} fill={stroke} className="packet-dot">
+                        <animateMotion
+                          key={`${key}-up-${snapshot.tick}`}
+                          dur="1.6s"
+                          repeatCount="indefinite"
+                          path={`M ${packetFrom.x} ${packetFrom.y} L ${packetTo.x} ${packetTo.y}`}
+                        />
+                      </circle>
+                    )}
+                    {(packetMode === 'rx_only' || packetMode === 'bidir') && (
+                      <circle r={3.2} fill={stroke} className="packet-dot">
+                        <animateMotion
+                          key={`${key}-dn-${snapshot.tick}`}
+                          dur="1.6s"
+                          begin={packetMode === 'bidir' ? '0.8s' : '0s'}
+                          repeatCount="indefinite"
+                          path={`M ${packetTo.x} ${packetTo.y} L ${packetFrom.x} ${packetFrom.y}`}
+                        />
+                      </circle>
+                    )}
+                  </>
                 )}
 
                 {(isActiveUplink || onSelectedPath || broken) && (

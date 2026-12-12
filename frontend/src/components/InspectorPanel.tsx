@@ -2,7 +2,7 @@ import React from 'react';
 import { CandidateScore, MeshNode, WireFramePreview } from '../types/mesh';
 
 interface InspectorPanelProps {
-  node: MeshNode;
+  node: MeshNode | null;
   activeLoadRatio: number;
   candidates: CandidateScore[];
   wireFrame: WireFramePreview | null;
@@ -27,6 +27,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onToggleDegraded,
   onToggleUplink,
 }) => {
+  if (!node) {
+    return (
+      <aside className="inspector-pane">
+        <div className="pane-section">
+          <div className="inspector-node-title">Node inspector</div>
+          <p style={{ color: 'var(--text-muted)', fontSize: 13, marginTop: 8, lineHeight: 1.5 }}>
+            Click any node on the topology canvas to inspect its telemetry, uplink path, S(p) parent
+            candidates, and wire frame.
+          </p>
+        </div>
+      </aside>
+    );
+  }
+
   const loadPct = Math.round(activeLoadRatio * 100);
   const loadColor =
     loadPct >= 85 ? 'var(--fault)' : loadPct >= 65 ? 'var(--warn)' : 'var(--ok)';
