@@ -50,14 +50,17 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [customPos, setCustomPos] = useState<Record<string, { x: number; y: number }>>({});
+
   const dragRef = useRef<{
-    active: boolean;
+    mode: 'none' | 'pan' | 'node';
+    nodeId?: string;
     moved: boolean;
     startX: number;
     startY: number;
-    origPanX: number;
-    origPanY: number;
-  }>({ active: false, moved: false, startX: 0, startY: 0, origPanX: 0, origPanY: 0 });
+    origX: number;
+    origY: number;
+  }>({ mode: 'none', moved: false, startX: 0, startY: 0, origX: 0, origY: 0 });
 
   const clampZoom = (z: number) => Math.max(0.55, Math.min(2.8, z));
 
@@ -79,20 +82,40 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
     setZoom(nextZoom);
   };
 
-  const handleMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
+  const handleCanvasMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
     if (e.button !== 0 && e.button !== 1) return;
     dragRef.current = {
-      active: true,
+      mode: 'pan',
       moved: false,
       startX: e.clientX,
       startY: e.clientY,
-      origPanX: pan.x,
-      origPanY: pan.y,
+      origX: pan.x,
+      origY: pan.y,
+    };
+  };
+
+  const handleNodeMouseDown = (
+    e: React.MouseEvent<SVGGElement>,
+    nodeId: string,
+    curX: number,
+    curY: number
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    onSelectNode(nodeId);
+    dragRef.current = {
+      mode: 'node',
+      nodeId,
+      moved: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: curX,
+      origY: curY,
     };
   };
 
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (!dragRef.current.active || !svgRef.current) return;
+    if (dragRef.current.mode === 'none' || !svgRef.current) return;
     const dxPx = e.clientX - dragRef.current.startX;
     const dyPx = e.clientY - dragRef.current.startY;
     if (Math.hypot(dxPx, dyPx) > 4) {
@@ -101,19 +124,36 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
     const rect = svgRef.current.getBoundingClientRect();
     const scaleX = VIEW_W / rect.width;
     const scaleY = VIEW_H / rect.height;
-    setPan({
-      x: dragRef.current.origPanX + dxPx * scaleX,
-      y: dragRef.current.origPanY + dyPx * scaleY,
-    });
+
+    if (dragRef.current.mode === 'pan') {
+      setPan({
+        x: dragRef.current.origX + dxPx * scaleX,
+        y: dragRef.current.origY + dyPx * scaleY,
+      });
+    } else if (dragRef.current.mode === 'node' && dragRef.current.nodeId) {
+      const targetId = dragRef.current.nodeId;
+      setCustomPos((prev) => ({
+        ...prev,
+        [targetId]: {
+          x: dragRef.current.origX + (dxPx * scaleX) / zoom,
+          y: dragRef.current.origY + (dyPx * scaleY) / zoom,
+        },
+      }));
+    }
   };
 
   const endDrag = () => {
-    dragRef.current.active = false;
+    dragRef.current.mode = 'none';
+    dragRef.current.nodeId = undefined;
   };
 
   const resetCamera = () => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
+  };
+
+  const resetLayout = () => {
+    setCustomPos({});
   };
 
   const nodes = Object.values(snapshot.nodes);
@@ -123,18 +163,52 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
     [snapshot.audit.articulationPoints]
   );
 
-  // Compute deterministic SVG coordinates based on depth & xHint
+  // Compute non-overlapping SVG coordinates per depth tier, overridden by manual drags
   const coords = useMemo(() => {
     const map: Record<string, { x: number; y: number }> = {};
+    const byDepth: Record<number, MeshNode[]> = {};
     for (const n of nodes) {
-      const clampedDepth = Math.max(0, Math.min(3, n.depth));
-      map[n.nodeId] = {
-        x: 160 + (n.xHint / 100) * (VIEW_W - 220),
-        y: DEPTH_Y[clampedDepth] ?? 472,
-      };
+      const d = Math.max(0, Math.min(3, n.depth));
+      if (!byDepth[d]) byDepth[d] = [];
+      byDepth[d].push(n);
+    }
+
+    const minSpacing = 128;
+    const leftBound = 168;
+    const rightBound = VIEW_W - 68;
+
+    for (const [dStr, tier] of Object.entries(byDepth)) {
+      const d = Number(dStr);
+      const sorted = [...tier].sort((a, b) => a.xHint - b.xHint || a.nodeId.localeCompare(b.nodeId));
+      const rawXs = sorted.map((n) => leftBound + (n.xHint / 100) * (rightBound - leftBound));
+
+      // Forward pass: push overlapping neighbors apart
+      for (let i = 1; i < rawXs.length; i++) {
+        if (rawXs[i] - rawXs[i - 1] < minSpacing) {
+          rawXs[i] = rawXs[i - 1] + minSpacing;
+        }
+      }
+      // Backward pass: keep within rightBound if possible
+      const overflow = rawXs[rawXs.length - 1] - rightBound;
+      if (overflow > 0) {
+        for (let i = rawXs.length - 1; i >= 0; i--) {
+          rawXs[i] -= overflow;
+          if (i > 0 && rawXs[i] - rawXs[i - 1] < minSpacing) {
+            rawXs[i - 1] = rawXs[i] - minSpacing;
+          }
+        }
+      }
+
+      sorted.forEach((n, idx) => {
+        const autoPos = {
+          x: Math.max(leftBound, rawXs[idx]),
+          y: DEPTH_Y[d] ?? 472,
+        };
+        map[n.nodeId] = customPos[n.nodeId] ?? autoPos;
+      });
     }
     return map;
-  }, [nodes]);
+  }, [nodes, customPos]);
 
   // Unique undirected RF links
   const rfLinks = useMemo(() => {
@@ -178,6 +252,11 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
         <button className="ctrl-btn" onClick={resetCamera} title="Reset Camera">
           Fit
         </button>
+        {Object.keys(customPos).length > 0 && (
+          <button className="ctrl-btn" onClick={resetLayout} title="Snap Nodes Back to Depth Grid">
+            Auto-Align
+          </button>
+        )}
       </div>
 
       <svg
@@ -188,10 +267,10 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
           width: '100%',
           height: '100%',
           display: 'block',
-          cursor: dragRef.current.active ? 'grabbing' : 'grab',
+          cursor: dragRef.current.mode === 'pan' ? 'grabbing' : 'grab',
         }}
         onWheel={handleWheel}
-        onMouseDown={handleMouseDown}
+        onMouseDown={handleCanvasMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={endDrag}
         onMouseLeave={endDrag}
@@ -385,10 +464,8 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
             <g
               key={node.nodeId}
               transform={`translate(${pos.x - w / 2}, ${pos.y - h / 2})`}
-              style={{ cursor: 'pointer' }}
-              onClick={() => {
-                if (!dragRef.current.moved) onSelectNode(node.nodeId);
-              }}
+              style={{ cursor: 'move' }}
+              onMouseDown={(e) => handleNodeMouseDown(e, node.nodeId, pos.x, pos.y)}
             >
               {/* Selection Reticle */}
               {isSelected && (
