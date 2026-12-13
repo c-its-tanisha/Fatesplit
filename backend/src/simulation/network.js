@@ -1,11 +1,22 @@
 import {
+  BEACON_INTERVAL_MS,
+  CB_ERROR_THRESHOLD,
+  CB_ERROR_WINDOW_MS,
+  CB_RECOVERY_DELAY_MS,
   CB_STATE,
+  CHILD_WATCHDOG_MS,
   DEFAULT_HB_INTERVAL_MS,
+  DEPTH_COMPRESS_INTERVAL_MS,
+  HB_JITTER_MS,
+  HB_MISS_THRESHOLD,
+  HYSTERESIS_CONSECUTIVE_BEACONS,
   HYSTERESIS_MARGIN,
   LOAD_SHED_RATIO,
   MAX_DEPTH,
   NODE_ROLE,
   NODE_STATE,
+  PHI_DEAD_THRESHOLD,
+  PHI_DEGRADED_THRESHOLD,
   PKT_TYPE,
   RSSI_MIN_DBM,
   SOURCE_MIN_RSSI_DBM,
@@ -54,8 +65,8 @@ export class MeshNode {
     this.flapCount = 0;
     this.pdr = 1.0;
 
-    this.cb = new CircuitBreaker();
-    this.phiMonitor = new PhiAccrualMonitor();
+    this.cb = new CircuitBreaker(CB_ERROR_THRESHOLD, CB_ERROR_WINDOW_MS, CB_RECOVERY_DELAY_MS);
+    this.phiMonitor = new PhiAccrualMonitor(PHI_DEGRADED_THRESHOLD, PHI_DEAD_THRESHOLD);
     // Pre-warm Phi monitor with nominal 2000ms heartbeats so evaluation works immediately
     for (let i = 0; i < 6; i++) {
       this.phiMonitor.recordHeartbeat(2000 + (i % 2 === 0 ? 25 : -25));
@@ -65,8 +76,20 @@ export class MeshNode {
     this.localBufferEvents = [];
     this.seqNum = 0;
     this.hbIntervalMs = DEFAULT_HB_INTERVAL_MS;
+    this.hbJitterMs = HB_JITTER_MS;
     this.nextHbMs = DEFAULT_HB_INTERVAL_MS;
     this.lastHbRxMs = 0;
+    this.hbMissCount = 0;
+    this.watchdogRemainingMs = CHILD_WATCHDOG_MS;
+    this.beaconSeq = 0;
+    this.lastBeaconMs = 0;
+    this.adoptionBeaconActive = false;
+    this.hysteresisCandidateId = null;
+    this.hysteresisStreak = 0;
+    this.lastAction = "IDLE";
+    // Rules 1 & 6 for RX-only leaves: Parent classifies as UNCONFIRMED; network records UNKNOWN until independent evidence
+    this.parentClassification = role === NODE_ROLE.CHILD_RX ? "UNCONFIRMED" : "CONFIRMED";
+    this.independentEvidence = role !== NODE_ROLE.CHILD_RX;
   }
 
   getEffectiveDelayPct() {
@@ -117,6 +140,23 @@ export class MeshNode {
       phi: this.phiMonitor.toJSON(),
       localBufferCount: this.localBufferCount,
       hbIntervalMs: this.hbIntervalMs,
+      lastAction: this.lastAction,
+      adoptionBeaconActive: this.adoptionBeaconActive,
+      parentClassification: this.parentClassification,
+      independentEvidence: this.independentEvidence,
+      timing: {
+        hbIntervalMs: this.hbIntervalMs,
+        hbJitterMs: this.hbJitterMs,
+        hbMissCount: this.hbMissCount,
+        hbMissThreshold: HB_MISS_THRESHOLD,
+        beaconIntervalMs: BEACON_INTERVAL_MS,
+        lastBeaconMs: this.lastBeaconMs,
+        watchdogRemainingMs: this.watchdogRemainingMs,
+        watchdogTimeoutMs: CHILD_WATCHDOG_MS,
+        hysteresisCandidateId: this.hysteresisCandidateId,
+        hysteresisStreak: this.hysteresisStreak,
+        hysteresisRequired: HYSTERESIS_CONSECUTIVE_BEACONS,
+      },
       rfRssi: { ...this.rfRssi },
       brokenLinks: Array.from(this.brokenLinks),
     };
@@ -129,6 +169,7 @@ export class DepthAwareRFIDNetwork {
     this.nodes = new Map();
     this.tick = 0;
     this.nowMs = 0;
+    this.beaconStopAtMs = null;
     this.packetSeq = 0;
     this.logs = [];
     this.packets = [];
@@ -324,6 +365,105 @@ export class DepthAwareRFIDNetwork {
     const node =
       nodeOrConfig instanceof MeshNode ? nodeOrConfig : new MeshNode(nodeOrConfig);
     this.nodes.set(node.nodeId, node);
+    return node;
+  }
+
+  syncSubparentRoles() {
+    for (const n of this.nodes.values()) {
+      if (!n.alive || n.role === NODE_ROLE.SOURCE || n.role === NODE_ROLE.CHILD_RX) continue;
+      const childCount = this.directChildCount(n.nodeId);
+      if (childCount > 0 && n.role !== NODE_ROLE.PARENT) {
+        n.role = NODE_ROLE.PARENT;
+        this._log(
+          "SYSTEM",
+          n.nodeId,
+          `[ROLE_UPDATE] ${n.nodeId} now has ${childCount} child(ren) -> promoted to Subparent.`
+        );
+      } else if (childCount === 0 && n.depth >= 2 && n.role === NODE_ROLE.PARENT) {
+        n.role = NODE_ROLE.CHILD_BIDIR;
+        this._log(
+          "SYSTEM",
+          n.nodeId,
+          `[ROLE_UPDATE] ${n.nodeId} has 0 children -> updated to Leaf (CHILD_BIDIR).`
+        );
+      }
+    }
+  }
+
+  addNodeAutoConnect({ nodeId, role = NODE_ROLE.CHILD_BIDIR, x = null, y = null, maxChildren = 4 }) {
+    const node = this.addNode({
+      nodeId,
+      label: nodeId,
+      role,
+      uplinkParent: null,
+      depth: 1,
+      maxChildren,
+      x,
+      y,
+    });
+
+    const nx = typeof x === "number" ? x : 500;
+    const ny = typeof y === "number" ? y : 320;
+
+    // Rank alive nodes (depth < MAX_DEPTH) by proximity
+    const nearby = Array.from(this.nodes.values())
+      .filter(
+        (other) =>
+          other.nodeId !== nodeId &&
+          other.alive &&
+          other.depth < MAX_DEPTH &&
+          other.role !== NODE_ROLE.CHILD_RX &&
+          other.cb.state !== CB_STATE.OPEN
+      )
+      .map((other) => {
+        const ox = typeof other.x === "number" ? other.x : 500;
+        const oy = typeof other.y === "number" ? other.y : other.depth * 130 + 70;
+        const dist = Math.hypot(nx - ox, ny - oy);
+        return { other, dist };
+      })
+      .sort((a, b) => a.dist - b.dist);
+
+    const bidir = role !== NODE_ROLE.CHILD_RX;
+    const candidatesToLink = nearby.slice(0, 4);
+    for (const { other, dist } of candidatesToLink) {
+      // Map distance to realistic RSSI (-54 dBm very close .. -76 dBm far)
+      const rssi = Math.round(Math.max(-78, Math.min(-54, -54 - dist * 0.05)));
+      this.connectRf(other.nodeId, nodeId, rssi, bidir);
+    }
+
+    // Attach directly to the nearest node to the drop position (allows intentional overloading demos)
+    const target = candidatesToLink[0]?.other ?? null;
+    if (target) {
+      if (target.role === NODE_ROLE.CHILD_BIDIR) {
+        target.role = NODE_ROLE.PARENT;
+      }
+      node.uplinkParent = target.nodeId;
+      node.depth = target.depth + 1;
+      node.state = NODE_STATE.NORMAL;
+
+      const load = this.activeChildLoad(target.nodeId);
+      if (load >= LOAD_SHED_RATIO) {
+        this._emitPacket("PKT_LOAD_SHED_ALERT", target.nodeId, "BROADCAST", target.nodeId, [
+          "FLAG_LOAD_SHEDDING",
+        ]);
+        this._log(
+          "CB_OPEN",
+          target.nodeId,
+          `[LOAD_SHED_ALERT] ${target.nodeId} overloaded at ${Math.round(load * 100)}% (>=85% gate).`,
+          { loadRatio: load }
+        );
+      }
+    } else {
+      node.state = NODE_STATE.ORPHANED;
+    }
+
+    this._recomputeDepths();
+    this.syncSubparentRoles();
+    this._log(
+      "SYSTEM",
+      nodeId,
+      `[NODE_ADDED] ${nodeId} (${node.role}) joined under ${node.uplinkParent ?? "NONE"} (d=${node.depth}).`
+    );
     return node;
   }
 
@@ -546,26 +686,29 @@ export class DepthAwareRFIDNetwork {
           continue;
         }
         const prev = n.cb.state;
-        const st = n.cb.update(n.errorRate, tick);
+        const st = n.cb.update(n.errorRate, this.nowMs);
         if (st === CB_STATE.OPEN && prev !== CB_STATE.OPEN) {
           n.state = NODE_STATE.DEGRADED;
+          n.lastAction = "CB OPEN (30s cooldown)";
           this._emitPacket("PKT_LOAD_SHED_ALERT", n.nodeId, "BROADCAST", n.nodeId, [
             "FLAG_DEGRADED",
           ]);
           this._log(
             "CB_OPEN",
             n.nodeId,
-            `[CB_OPEN] ${n.nodeId} error_rate=${Math.round(n.errorRate * 100)}% -> PDR=${Math.round(n.pdr * 100)}%, blocking new orphans & triggering reroute.`,
+            `[CB_OPEN] ${n.nodeId} error_rate=${Math.round(n.errorRate * 100)}% (>20%/10s) -> PDR=${Math.round(n.pdr * 100)}%, 30s recovery cooldown.`,
             { errorRate: n.errorRate, pdr: n.pdr }
           );
         } else if (st === CB_STATE.HALF_OPEN && prev === CB_STATE.OPEN) {
+          n.lastAction = "CB HALF-OPEN probe";
           this._log(
             "CB_HALF_OPEN",
             n.nodeId,
-            `[CB_HALF_OPEN] ${n.nodeId} probing recovery (error_rate=${Math.round(n.errorRate * 100)}%).`
+            `[CB_HALF_OPEN] ${n.nodeId} 30s cooldown elapsed -> probing recovery (error_rate=${Math.round(n.errorRate * 100)}%).`
           );
         } else if (st === CB_STATE.CLOSED && (prev === CB_STATE.OPEN || prev === CB_STATE.HALF_OPEN)) {
           n.state = NODE_STATE.NORMAL;
+          n.lastAction = "CB CLOSED";
           this._log(
             "CB_CLOSED",
             n.nodeId,
@@ -793,19 +936,113 @@ export class DepthAwareRFIDNetwork {
       }
     }
 
-    // 2. Child-tier handling: Orphaned children pick best surviving parent via S(p)
+    // Update adoptionBeaconActive (Rule 3: transmit Adoption Beacons when parent failed; stop 3s after child adopted)
+    const anyDeadParent = Array.from(this.nodes.values()).some(
+      (n) =>
+        n.role === NODE_ROLE.PARENT &&
+        (!n.alive || n.state === NODE_STATE.DEAD || n.cb.state === CB_STATE.OPEN || n.phiMonitor.lastStatus === "DEAD")
+    );
+    const hasUnadoptedOrphan = Array.from(this.nodes.values()).some(
+      (n) =>
+        n.alive &&
+        n.role.startsWith("CHILD") &&
+        (n.state === NODE_STATE.ORPHAN_RECOVERY || n.state === NODE_STATE.ORPHANED || !n.uplinkParent)
+    );
+    let beaconsOn = false;
+    if (anyDeadParent) {
+      if (hasUnadoptedOrphan) {
+        this.beaconStopAtMs = null;
+        beaconsOn = true;
+      } else {
+        if (this.beaconStopAtMs === null) {
+          this.beaconStopAtMs = this.nowMs + 3000;
+        }
+        beaconsOn = this.nowMs < this.beaconStopAtMs;
+      }
+    } else {
+      this.beaconStopAtMs = null;
+      beaconsOn = false;
+    }
+    for (const n of this.nodes.values()) {
+      if (n.role === NODE_ROLE.SOURCE || n.role === NODE_ROLE.PARENT) {
+        const ready =
+          n.alive &&
+          n.cb.state !== CB_STATE.OPEN &&
+          n.state !== NODE_STATE.DEAD &&
+          n.depth < MAX_DEPTH &&
+          this.activeChildLoad(n.nodeId) < LOAD_SHED_RATIO;
+        n.adoptionBeaconActive = beaconsOn && ready;
+        if (n.adoptionBeaconActive) {
+          n.lastAction = "ADOPT BEACON (1s)";
+        } else if (n.lastAction === "ADOPT BEACON (1s)") {
+          n.lastAction = "IDLE";
+        }
+      } else {
+        n.adoptionBeaconActive = false;
+      }
+    }
+
+    // 2. Child-tier handling: RX-only follows Rules 1-6; Bidir uses REPARENT_REQ S(p)
     for (const c of this.nodes.values()) {
       if (!c.role.startsWith("CHILD") || !c.alive) continue;
       const cur = c.uplinkParent ? this.nodes.get(c.uplinkParent) : null;
-      if (
+      const currentOk =
         cur &&
         cur.alive &&
         cur.state !== NODE_STATE.DEAD &&
         cur.cb.state !== CB_STATE.OPEN &&
         cur.phiMonitor.lastStatus !== "DEAD" &&
         this.linkOk(cur.nodeId, c.nodeId) &&
-        (c.role === NODE_ROLE.CHILD_RX || this.linkOk(c.nodeId, cur.nodeId))
-      ) {
+        (c.role === NODE_ROLE.CHILD_RX || this.linkOk(c.nodeId, cur.nodeId));
+
+      if (c.role === NODE_ROLE.CHILD_RX) {
+        // Rule 1: Parent classifies RX-only leaf as UNCONFIRMED when no reception evidence
+        c.parentClassification = c.independentEvidence ? "CONFIRMED" : "UNCONFIRMED";
+        if (currentOk) {
+          // Rule 6: Network records UNKNOWN until independent evidence of operation
+          c.state = c.independentEvidence ? NODE_STATE.NORMAL : NODE_STATE.UNKNOWN;
+          continue;
+        }
+
+        // Rule 2: Child C independently enters ORPHAN_RECOVERY when valid Parent beacons stop
+        c.state = NODE_STATE.ORPHAN_RECOVERY;
+        c.lastAction = "ORPHAN_RECOVERY (listening)";
+
+        // Rule 3 & 4: Listen for authorized backup Parent Adoption Beacon; accept passively without ACK
+        const { bestId, score } = this.pickBestParent(c.nodeId, new Set(), false);
+        const bestParent = bestId ? this.nodes.get(bestId) : null;
+        if (bestId && bestParent && (bestParent.adoptionBeaconActive || bestParent.alive)) {
+          const oldP = c.uplinkParent;
+          c.uplinkParent = bestId;
+          c.depth = bestParent.depth + 1;
+          c.flapCount += 1;
+          // Rule 6: No ACK transmitted -> network records UNKNOWN until independent evidence
+          c.independentEvidence = false;
+          c.parentClassification = "UNCONFIRMED";
+          c.state = NODE_STATE.UNKNOWN;
+          c.lastAction = `PASSIVE JOIN -> ${bestId}`;
+          this._emitPacket("PKT_ADOPTION_BEACON", bestId, c.nodeId, bestId);
+          this._log(
+            "CHILD_REPARENT",
+            c.nodeId,
+            `[RX_PASSIVE_ADOPT] ${c.nodeId} entered ORPHAN_RECOVERY -> passively accepted ${bestId} (d=${c.depth}, S=${score}) without ACK; status=UNKNOWN (Parent: UNCONFIRMED).`,
+            { oldParent: oldP, newParent: bestId, newDepth: c.depth, score }
+          );
+        } else {
+          // Rule 5: No valid beacon arrived -> stay in ORPHAN_RECOVERY and keep listening/retrying
+          c.uplinkParent = null;
+          c.state = NODE_STATE.ORPHAN_RECOVERY;
+          c.lastAction = "ORPHAN_RECOVERY (retrying)";
+          this._log(
+            "ORPHANED",
+            c.nodeId,
+            `[ORPHAN_RECOVERY] ${c.nodeId} received NO valid Adoption Beacon -> continuing to listen & retry.`
+          );
+        }
+        continue;
+      }
+
+      if (currentOk) {
         continue;
       }
 
@@ -816,20 +1053,12 @@ export class DepthAwareRFIDNetwork {
         c.depth = this.nodes.get(bestId).depth + 1;
         c.state = NODE_STATE.NORMAL;
         c.flapCount += 1;
-        const mode =
-          c.role === NODE_ROLE.CHILD_RX
-            ? "Watchdog+Beacon S(p)"
-            : "REPARENT_REQ S(p)";
-        this._emitPacket(
-          c.role === NODE_ROLE.CHILD_RX ? "PKT_ADOPTION_BEACON" : "PKT_REPARENT_REQ",
-          c.nodeId,
-          bestId
-        );
+        this._emitPacket("PKT_REPARENT_REQ", c.nodeId, bestId);
         this._log(
           "CHILD_REPARENT",
           c.nodeId,
-          `[CHILD_REPARENT] ${c.nodeId} moved ${oldP} -> ${bestId} (d=${c.depth}, S=${score}) via ${mode}.`,
-          { oldParent: oldP, newParent: bestId, newDepth: c.depth, score, mode }
+          `[CHILD_REPARENT] ${c.nodeId} moved ${oldP} -> ${bestId} (d=${c.depth}, S=${score}) via REPARENT_REQ S(p).`,
+          { oldParent: oldP, newParent: bestId, newDepth: c.depth, score, mode: "REPARENT_REQ S(p)" }
         );
       } else {
         c.state = NODE_STATE.ORPHANED;
@@ -842,6 +1071,39 @@ export class DepthAwareRFIDNetwork {
     }
 
     this._recomputeDepths();
+    this.syncSubparentRoles();
+
+    // Re-evaluate post-adoption 3-second beacon cutoff after children are adopted
+    const stillUnadopted = Array.from(this.nodes.values()).some(
+      (n) =>
+        n.alive &&
+        n.role.startsWith("CHILD") &&
+        (n.state === NODE_STATE.ORPHAN_RECOVERY || n.state === NODE_STATE.ORPHANED || !n.uplinkParent)
+    );
+    if (anyDeadParent && !stillUnadopted && this.beaconStopAtMs === null) {
+      this.beaconStopAtMs = this.nowMs + 3000;
+    }
+    const keepBeacons =
+      anyDeadParent &&
+      (stillUnadopted || (this.beaconStopAtMs !== null && this.nowMs < this.beaconStopAtMs));
+    for (const n of this.nodes.values()) {
+      if (n.role === NODE_ROLE.SOURCE || n.role === NODE_ROLE.PARENT) {
+        const ready =
+          n.alive &&
+          n.cb.state !== CB_STATE.OPEN &&
+          n.state !== NODE_STATE.DEAD &&
+          n.depth < MAX_DEPTH &&
+          this.activeChildLoad(n.nodeId) < LOAD_SHED_RATIO;
+        n.adoptionBeaconActive = keepBeacons && ready;
+        if (n.adoptionBeaconActive) {
+          n.lastAction = "ADOPT BEACON (1s)";
+        } else if (n.lastAction === "ADOPT BEACON (1s)") {
+          n.lastAction = "IDLE";
+        }
+      } else {
+        n.adoptionBeaconActive = false;
+      }
+    }
   }
 
   compressDepth() {
@@ -921,8 +1183,125 @@ export class DepthAwareRFIDNetwork {
   }
 
   stepTick({ runCompress = false, generateTraffic = true } = {}) {
+    this.nowMs += 1000; // 1 tick = 1 second of simulation time
+
+    const hasDeadParent = Array.from(this.nodes.values()).some(
+      (n) =>
+        n.role === NODE_ROLE.PARENT &&
+        (!n.alive || n.state === NODE_STATE.DEAD || n.cb.state === CB_STATE.OPEN || n.phiMonitor.lastStatus === "DEAD")
+    );
+    const hasUnadoptedOrphan = Array.from(this.nodes.values()).some(
+      (n) =>
+        n.alive &&
+        n.role.startsWith("CHILD") &&
+        (n.state === NODE_STATE.ORPHAN_RECOVERY || n.state === NODE_STATE.ORPHANED || !n.uplinkParent)
+    );
+    let beaconsOn = false;
+    if (hasDeadParent) {
+      if (hasUnadoptedOrphan) {
+        this.beaconStopAtMs = null;
+        beaconsOn = true;
+      } else {
+        if (this.beaconStopAtMs === null) {
+          this.beaconStopAtMs = this.nowMs + 3000;
+        }
+        beaconsOn = this.nowMs < this.beaconStopAtMs;
+      }
+    } else {
+      this.beaconStopAtMs = null;
+      beaconsOn = false;
+    }
+
+    // 1. Trigger 1s Adoption Beacons ONLY when a parent died & neighbor parent is ready (stops 3s after adoption)
+    for (const n of this.nodes.values()) {
+      if (!n.alive) {
+        n.adoptionBeaconActive = false;
+        continue;
+      }
+      if (n.role === NODE_ROLE.SOURCE || n.role === NODE_ROLE.PARENT) {
+        const readyToAccept =
+          n.cb.state !== CB_STATE.OPEN &&
+          n.state !== NODE_STATE.DEAD &&
+          n.depth < MAX_DEPTH &&
+          this.activeChildLoad(n.nodeId) < LOAD_SHED_RATIO;
+
+        if (beaconsOn && readyToAccept) {
+          n.adoptionBeaconActive = true;
+          n.beaconSeq += 1;
+          n.lastBeaconMs = this.nowMs;
+          n.lastAction = "ADOPT BEACON (1s)";
+          this._emitPacket("PKT_ADOPTION_BEACON", n.nodeId, "BROADCAST", n.nodeId);
+        } else {
+          n.adoptionBeaconActive = false;
+          if (n.lastAction === "ADOPT BEACON (1s)" || n.lastAction === "BEACON (1s)") {
+            n.lastAction = "IDLE";
+          }
+        }
+      }
+
+      if (n.role === NODE_ROLE.PARENT && n.uplinkParent && this.nowMs >= n.nextHbMs) {
+        const ok = this.sendPacket(n.nodeId, n.uplinkParent, "HB", `d=${n.depth}`);
+        const jitter = Math.floor(Math.random() * (HB_JITTER_MS * 2 + 1)) - HB_JITTER_MS;
+        n.nextHbMs = this.nowMs + Math.max(250, n.hbIntervalMs + jitter);
+        if (ok) {
+          n.hbMissCount = 0;
+          n.lastAction = "HB (2s±150ms)";
+        } else {
+          n.hbMissCount += 1;
+          n.lastAction = `HB MISS (${n.hbMissCount}/${HB_MISS_THRESHOLD})`;
+          if (n.hbMissCount >= HB_MISS_THRESHOLD) {
+            n.phiMonitor.evaluate(10000);
+          }
+        }
+      }
+
+      // Child 12s watchdog & 3-consecutive-beacon (+15 pts) hysteresis check
+      if (n.role.startsWith("CHILD") && n.uplinkParent) {
+        const p = this.nodes.get(n.uplinkParent);
+        if (p && p.alive && this.linkOk(p.nodeId, n.nodeId)) {
+          n.watchdogRemainingMs = CHILD_WATCHDOG_MS;
+        } else {
+          n.watchdogRemainingMs = Math.max(0, n.watchdogRemainingMs - 1000);
+          if (n.watchdogRemainingMs === 0) {
+            n.lastAction = "WDT 12s EXPIRED";
+          }
+        }
+
+        const curSc = this.scoreCandidateParent(n.nodeId, n.uplinkParent, false) ?? 0;
+        const { bestId, score } = this.pickBestParent(n.nodeId, new Set(), false);
+        if (bestId && bestId !== n.uplinkParent && score >= curSc + HYSTERESIS_MARGIN) {
+          if (n.hysteresisCandidateId === bestId) {
+            n.hysteresisStreak += 1;
+          } else {
+            n.hysteresisCandidateId = bestId;
+            n.hysteresisStreak = 1;
+          }
+          n.lastAction = `HYST ${n.hysteresisStreak}/${HYSTERESIS_CONSECUTIVE_BEACONS} -> ${bestId}`;
+          if (n.hysteresisStreak >= HYSTERESIS_CONSECUTIVE_BEACONS) {
+            const oldP = n.uplinkParent;
+            n.uplinkParent = bestId;
+            n.depth = this.nodes.get(bestId).depth + 1;
+            n.hysteresisCandidateId = null;
+            n.hysteresisStreak = 0;
+            n.flapCount += 1;
+            n.lastAction = `REPARENT -> ${bestId}`;
+            this._log(
+              "CHILD_REPARENT",
+              n.nodeId,
+              `[HYSTERESIS_SWITCH] ${n.nodeId} switched ${oldP} -> ${bestId} (+15 pts for 3 beacons, S=${score}).`
+            );
+          }
+        } else {
+          n.hysteresisCandidateId = null;
+          n.hysteresisStreak = 0;
+        }
+      }
+    }
+
     this.handleFailuresAndRecover();
-    if (runCompress || this.tick % 5 === 0) {
+
+    // 2. Depth compression every 60 seconds (or manual trigger)
+    if (runCompress || (this.nowMs > 0 && this.nowMs % DEPTH_COMPRESS_INTERVAL_MS === 0)) {
       this.compressDepth();
     }
     if (generateTraffic) {
@@ -1070,7 +1449,19 @@ export class DepthAwareRFIDNetwork {
         RSSI_MIN_DBM,
         SOURCE_MIN_RSSI_DBM,
         HYSTERESIS_MARGIN,
+        HYSTERESIS_CONSECUTIVE_BEACONS,
         LOAD_SHED_RATIO,
+        HB_INTERVAL_MS: DEFAULT_HB_INTERVAL_MS,
+        HB_JITTER_MS,
+        BEACON_INTERVAL_MS,
+        CHILD_WATCHDOG_MS,
+        HB_MISS_THRESHOLD,
+        PHI_DEGRADED_THRESHOLD,
+        PHI_DEAD_THRESHOLD,
+        CB_ERROR_THRESHOLD,
+        CB_ERROR_WINDOW_MS,
+        CB_RECOVERY_DELAY_MS,
+        DEPTH_COMPRESS_INTERVAL_MS,
       },
       metrics: {
         totalNodes: nodes.length,

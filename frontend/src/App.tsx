@@ -10,6 +10,7 @@ import { MeshSnapshot, ScenarioId } from './types/mesh';
 import { MeshCanvas } from './components/MeshCanvas';
 import { InspectorPanel } from './components/InspectorPanel';
 import { ContractModal } from './components/ContractModal';
+import { RealLifeAntennaDemo } from './components/RealLifeAntennaDemo';
 
 const SCENARIOS: Array<{ id: ScenarioId; label: string }> = [
   { id: 'NOMINAL', label: 'Normal (13 devices)' },
@@ -48,6 +49,7 @@ export const App: React.FC = () => {
   const [wsStatus, setWsStatus] = useState<WsStatus>('DISCONNECTED');
   const [wsDetail, setWsDetail] = useState<string>('');
   const [contractOpen, setContractOpen] = useState<boolean>(false);
+  const [antennaDemoOpen, setAntennaDemoOpen] = useState<boolean>(false);
 
   const dispatchCommand = (cmd: BackendCommand) => {
     if (cmd.action === 'run_scenario') {
@@ -86,6 +88,17 @@ export const App: React.FC = () => {
         break;
       case 'set_node_metrics':
         next = eng.setNodeMetrics(cmd.nodeId, cmd.errorRate, cmd.delayPct);
+        break;
+      case 'add_node':
+        next = eng.addNodeAutoConnect(cmd.nodeId, cmd.role, cmd.x, cmd.y);
+        setSelectedNodeId(cmd.nodeId);
+        break;
+      case 'delete_node':
+        next = eng.removeNode(cmd.nodeId);
+        if (selectedNodeId === cmd.nodeId) setSelectedNodeId(null);
+        break;
+      case 'confirm_rx_evidence':
+        next = eng.confirmRxEvidence(cmd.nodeId);
         break;
       case 'toggle_link':
         next = eng.toggleLinkBroken(cmd.a, cmd.b);
@@ -204,6 +217,12 @@ export const App: React.FC = () => {
             <span className="telem-val accent">{String(snapshot.tick).padStart(3, '0')}</span>
           </div>
           <div className="telem-pill">
+            <span className="telem-label">Sim Time</span>
+            <span className="telem-val">
+              {Math.round((snapshot.nowMs ?? snapshot.tick * 1000) / 1000)}s
+            </span>
+          </div>
+          <div className="telem-pill">
             <span className="telem-label">Devices</span>
             <span className="telem-val">{nodeCount}</span>
           </div>
@@ -276,6 +295,9 @@ export const App: React.FC = () => {
               />
             </>
           )}
+          <button className="ctrl-btn primary" onClick={() => setAntennaDemoOpen(true)}>
+            5-Node RF Demo
+          </button>
           <button className="ctrl-btn" onClick={() => setContractOpen(true)}>
             API contract
           </button>
@@ -333,6 +355,10 @@ export const App: React.FC = () => {
         selectedNodeId={selectedNode?.nodeId ?? null}
         onSelectNode={setSelectedNodeId}
         onToggleLink={(a, b) => dispatchCommand({ action: 'toggle_link', a, b })}
+        onAddNode={(nodeId, role, x, y) => {
+          dispatchCommand({ action: 'add_node', nodeId, role, x, y });
+          setSelectedNodeId(nodeId);
+        }}
       />
 
       {/* Right Telemetry & S(p) Inspector */}
@@ -347,6 +373,13 @@ export const App: React.FC = () => {
           dispatchCommand({ action: 'set_node_metrics', nodeId, errorRate, delayPct })
         }
         onToggleUplink={(a, b) => dispatchCommand({ action: 'toggle_link', a, b })}
+        onDeleteNode={(nodeId) => {
+          dispatchCommand({ action: 'delete_node', nodeId });
+          if (selectedNodeId === nodeId) setSelectedNodeId(null);
+        }}
+        onConfirmEvidence={(nodeId) =>
+          dispatchCommand({ action: 'confirm_rx_evidence', nodeId })
+        }
       />
 
       {/* Bottom Dock: Network Health Check + Activity Log */}
@@ -406,6 +439,7 @@ export const App: React.FC = () => {
       </section>
 
       <ContractModal open={contractOpen} onClose={() => setContractOpen(false)} />
+      {antennaDemoOpen && <RealLifeAntennaDemo onClose={() => setAntennaDemoOpen(false)} />}
     </div>
   );
 };

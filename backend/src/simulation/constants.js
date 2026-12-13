@@ -7,8 +7,19 @@ export const MAX_DEPTH = 3;
 export const RSSI_MIN_DBM = -85.0;
 export const SOURCE_MIN_RSSI_DBM = -72.0;
 export const HYSTERESIS_MARGIN = 15.0;
+export const HYSTERESIS_CONSECUTIVE_BEACONS = 3;
 export const LOAD_SHED_RATIO = 0.85;
 export const DEFAULT_HB_INTERVAL_MS = 2000;
+export const HB_JITTER_MS = 150;
+export const BEACON_INTERVAL_MS = 1000;
+export const CHILD_WATCHDOG_MS = 12000;
+export const HB_MISS_THRESHOLD = 3;
+export const PHI_DEGRADED_THRESHOLD = 3.0;
+export const PHI_DEAD_THRESHOLD = 8.0;
+export const CB_ERROR_THRESHOLD = 0.20;
+export const CB_ERROR_WINDOW_MS = 10000;
+export const CB_RECOVERY_DELAY_MS = 30000;
+export const DEPTH_COMPRESS_INTERVAL_MS = 60000;
 export const MIN_RECOMMENDED_NODES = 10;
 
 export const NODE_ROLE = Object.freeze({
@@ -25,6 +36,9 @@ export const NODE_STATE = Object.freeze({
   BRIDGED: "BRIDGED",
   ISOLATED_LOCAL: "ISOLATED_LOCAL",
   ORPHANED: "ORPHANED",
+  ORPHAN_RECOVERY: "ORPHAN_RECOVERY",
+  UNCONFIRMED: "UNCONFIRMED",
+  UNKNOWN: "UNKNOWN",
   FENCED: "FENCED",
   REBOOTED: "REBOOTED",
 });

@@ -7,6 +7,9 @@ export type NodeState =
   | 'BRIDGED'
   | 'ISOLATED_LOCAL'
   | 'ORPHANED'
+  | 'ORPHAN_RECOVERY'
+  | 'UNCONFIRMED'
+  | 'UNKNOWN'
   | 'REBOOTED'
   | 'FENCED';
 
@@ -60,6 +63,23 @@ export interface MeshNode {
   cb: CircuitBreakerModel;
   localBufferCount: number;
   lastPacketType: PacketType;
+  lastAction?: string;
+  adoptionBeaconActive?: boolean;
+  parentClassification?: 'UNCONFIRMED' | 'CONFIRMED';
+  independentEvidence?: boolean;
+  timing?: {
+    hbIntervalMs: number;
+    hbJitterMs: number;
+    hbMissCount: number;
+    hbMissThreshold: number;
+    beaconIntervalMs: number;
+    lastBeaconMs: number;
+    watchdogRemainingMs: number;
+    watchdogTimeoutMs: number;
+    hysteresisCandidateId: string | null;
+    hysteresisStreak: number;
+    hysteresisRequired: number;
+  };
   /** Normalized 0..100 horizontal anchor hint for deterministic CAD layout */
   xHint: number;
 }
@@ -124,6 +144,7 @@ export interface WireFramePreview {
 
 export interface MeshSnapshot {
   tick: number;
+  nowMs?: number;
   nodes: Record<string, MeshNode>;
   logs: LogEntry[];
   audit: TopologyAudit;

@@ -103,10 +103,11 @@ test("Monitors: PhiAccrualMonitor, CircuitBreaker, auditTopology, claimBeats", (
   assert.equal(phi.evaluate(2005).status, "HEALTHY");
   assert.equal(phi.evaluate(5000).status, "DEAD");
 
-  const cb = new CircuitBreaker(0.2, 3);
-  assert.equal(cb.update(0.35, 1), "OPEN");
-  assert.equal(cb.update(0.0, 4), "HALF_OPEN");
-  assert.equal(cb.update(0.0, 5), "CLOSED");
+  const cb = new CircuitBreaker(0.2, 10000, 30000);
+  assert.equal(cb.update(0.25, 1000), "CLOSED");
+  assert.equal(cb.update(0.25, 11000), "OPEN");
+  assert.equal(cb.update(0.0, 41000), "HALF_OPEN");
+  assert.equal(cb.update(0.0, 42000), "CLOSED");
 
   const audit = auditTopology({
     A: new Set(["B"]),
@@ -146,11 +147,16 @@ test("Scenario 5: Custom heartbeat pinging, custom scheduled packets & stepClock
   assert.ok(mesh.scoreCandidateParent("P_A_SUB", "SRC") !== null);
 });
 
-test("P_A >25% error reroutes P_A_SUB directly to SRC, and 100% error disconnects P_A", () => {
+test("P_A >25% error over 10s reroutes P_A_SUB directly to SRC, and 100% error disconnects P_A", () => {
   const mesh = buildDefaultMeshNetwork();
   mesh.nodes.get("P_A").errorRate = 0.25;
+  mesh.nowMs = 0;
   mesh.handleFailuresAndRecover(1);
+  assert.equal(mesh.nodes.get("P_A").cb.state, "CLOSED");
 
+  // After 10 seconds (>20% over 10s window), Circuit Breaker trips OPEN
+  mesh.nowMs = 10000;
+  mesh.handleFailuresAndRecover(10);
   assert.equal(mesh.nodes.get("P_A").cb.state, "OPEN");
   assert.equal(mesh.nodes.get("P_A_SUB").uplinkParent, "SRC");
   assert.equal(mesh.nodes.get("P_A_SUB").depth, 1);
@@ -158,7 +164,7 @@ test("P_A >25% error reroutes P_A_SUB directly to SRC, and 100% error disconnect
   assert.notEqual(mesh.nodes.get("C_A2_RX").uplinkParent, "P_A");
 
   mesh.nodes.get("P_A").errorRate = 1.0;
-  mesh.handleFailuresAndRecover(2);
+  mesh.handleFailuresAndRecover(11);
   assert.equal(mesh.nodes.get("P_A").alive, false);
   assert.equal(mesh.nodes.get("P_A").state, "DEAD");
   assert.equal(mesh.nodes.get("P_A").uplinkParent, null);
@@ -187,6 +193,72 @@ test("Delay thresholds: >30% reroutes 50% of traffic, >=70% and 100% reroute 100
   mesh2.nodes.get("P_A").customDelayPct = 100;
   mesh2.handleFailuresAndRecover(1);
   assert.equal(mesh2.directChildCount("P_A"), 0);
+});
+
+test("Auto-role sync: leaf node is never labelled subparent, and adding/deleting updates roles", () => {
+  const mesh = buildDefaultMeshNetwork();
+  // Remove P_A_SUB's children -> P_A_SUB (d=2) becomes a leaf and must demote to CHILD_BIDIR
+  mesh.removeNode("C_SUB1");
+  mesh.removeNode("C_SUB2_RX");
+  mesh.handleFailuresAndRecover(1);
+  assert.equal(mesh.nodes.get("P_A_SUB").role, "CHILD_BIDIR");
+
+  // Drop a new node right next to C_A1 (280, 350) -> C_A1 promotes to PARENT (Subparent) if chosen,
+  // or deleting all children of a subparent demotes it back to CHILD_BIDIR
+  const added = mesh.addNodeAutoConnect({ nodeId: "N_DROP_1", role: "CHILD_BIDIR", x: 280, y: 450 });
+  assert.ok(added.uplinkParent !== null);
+  const parentOfNew = mesh.nodes.get(added.uplinkParent);
+  assert.ok(parentOfNew.role === "PARENT" || parentOfNew.role === "SOURCE");
+
+  mesh.removeNode("N_DROP_1");
+  mesh.handleFailuresAndRecover(2);
+  if (parentOfNew.depth >= 2 && mesh.directChildCount(parentOfNew.nodeId) === 0) {
+    assert.equal(parentOfNew.role, "CHILD_BIDIR");
+  }
+
+  // Adoption beacons: OFF in nominal state, ON when parent dies, stops 3s after child is adopted
+  const beaconMesh = buildDefaultMeshNetwork();
+  beaconMesh.stepTick();
+  assert.equal(beaconMesh.nodes.get("P_B").adoptionBeaconActive, false);
+  beaconMesh.setNodeAlive("P_A", false, "CRASH");
+  beaconMesh.stepTick(); // nowMs=2000, adopted -> beaconStopAtMs=5000
+  assert.equal(beaconMesh.nodes.get("P_B").adoptionBeaconActive, true);
+  beaconMesh.stepTick(); // nowMs=3000 (< 5000) -> still ON
+  assert.equal(beaconMesh.nodes.get("P_B").adoptionBeaconActive, true);
+  beaconMesh.stepTick(); // nowMs=4000 (< 5000) -> still ON
+  assert.equal(beaconMesh.nodes.get("P_B").adoptionBeaconActive, true);
+  beaconMesh.stepTick(); // nowMs=5000 (3s after adoption) -> stops!
+  assert.equal(beaconMesh.nodes.get("P_B").adoptionBeaconActive, false);
+
+  // Dropping nodes directly near P_A (200, 200) attaches them to P_A even past 85% load
+  const d1 = mesh.addNodeAutoConnect({ nodeId: "N_OVL_1", role: "CHILD_BIDIR", x: 205, y: 215 });
+  const d2 = mesh.addNodeAutoConnect({ nodeId: "N_OVL_2", role: "CHILD_BIDIR", x: 195, y: 200 });
+  assert.equal(d1.uplinkParent, "P_A");
+  assert.equal(d2.uplinkParent, "P_A");
+  assert.ok(mesh.activeChildLoad("P_A") >= 0.85);
+});
+
+test("RX-only leaf Rules 1-6: UNCONFIRMED, ORPHAN_RECOVERY, passive adopt, UNKNOWN until evidence", () => {
+  const mesh = buildDefaultMeshNetwork();
+  const rx = mesh.nodes.get("C_A2_RX");
+  // Rule 1 & 6: Parent classifies as UNCONFIRMED; network records UNKNOWN until independent evidence
+  mesh.handleFailuresAndRecover(1);
+  assert.equal(rx.parentClassification, "UNCONFIRMED");
+  assert.equal(rx.state, "UNKNOWN");
+
+  // Rule 2, 3, 4: P_A dies -> P_B sends Adoption Beacon -> C_A2_RX passively accepts P_B without ACK -> status UNKNOWN
+  mesh.setNodeAlive("P_A", false, "CRASH");
+  mesh.handleFailuresAndRecover(2);
+  assert.equal(rx.uplinkParent, "P_B");
+  assert.equal(rx.state, "UNKNOWN");
+  assert.equal(rx.parentClassification, "UNCONFIRMED");
+
+  // Rule 5: If no valid beacon arrives (all reachable parents down), stays in ORPHAN_RECOVERY listening & retrying
+  mesh.setNodeAlive("P_B", false, "CRASH");
+  mesh.setNodeAlive("P_C", false, "CRASH");
+  mesh.handleFailuresAndRecover(3);
+  assert.equal(rx.state, "ORPHAN_RECOVERY");
+  assert.equal(rx.uplinkParent, null);
 });
 
 test("REST API & WebSocket server integration", async (t) => {
@@ -234,7 +306,7 @@ test("REST API & WebSocket server integration", async (t) => {
   });
   assert.equal(addRes.status, 201);
   const addData = await addRes.json();
-  assert.equal(addData.snapshot.metrics.totalNodes, 14);
+  assert.equal(addData.metrics.totalNodes, 14);
 
   // 5. Custom errorRate & delayPct via PATCH /api/nodes/:id causes model reaction
   const customRes = await fetch(`${baseUrl}/api/nodes/P_A`, {

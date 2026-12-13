@@ -13,7 +13,16 @@ import {
 export const MAX_DEPTH = 3;
 export const RSSI_MIN_DBM = -85.0;
 export const HYSTERESIS_MARGIN = 15.0;
+export const HYSTERESIS_CONSECUTIVE_BEACONS = 3;
 export const LOAD_SHED_RATIO = 0.85;
+export const HB_INTERVAL_MS = 2000;
+export const HB_JITTER_MS = 150;
+export const BEACON_INTERVAL_MS = 1000;
+export const CHILD_WATCHDOG_MS = 12000;
+export const HB_MISS_THRESHOLD = 3;
+export const CB_ERROR_WINDOW_MS = 10000;
+export const CB_RECOVERY_DELAY_MS = 30000;
+export const DEPTH_COMPRESS_INTERVAL_MS = 60000;
 
 export function depthBonus(depth: number): number {
   const table: Record<number, number> = { 0: 100.0, 1: 80.0, 2: 55.0, 3: 30.0 };
@@ -379,6 +388,7 @@ export class DepthAwareRFIDEngine {
   }
 
   private delayShedTier: Record<string, number> = {};
+  private beaconStopAtMs: number | null = null;
 
   private applyDelayRerouting(tick: number): void {
     for (const p of Object.values(this.nodes)) {
@@ -450,8 +460,118 @@ export class DepthAwareRFIDEngine {
   public stepTick(): MeshSnapshot {
     this.tick += 1;
     const t = this.tick;
+    const nowMs = t * 1000;
+
+    const hasDeadParent = Object.values(this.nodes).some(
+      (n) =>
+        n.role === 'PARENT' &&
+        (!n.alive || n.state === 'DEAD' || n.cb.state === 'OPEN' || n.phiStatus === 'DEAD')
+    );
+    const hasUnadoptedOrphan = Object.values(this.nodes).some(
+      (n) =>
+        n.alive &&
+        n.role.startsWith('CHILD') &&
+        (n.state === 'ORPHAN_RECOVERY' || n.state === 'ORPHANED' || !n.uplinkParent)
+    );
+    let beaconsOn = false;
+    if (hasDeadParent) {
+      if (hasUnadoptedOrphan) {
+        this.beaconStopAtMs = null;
+        beaconsOn = true;
+      } else {
+        if (this.beaconStopAtMs === null) {
+          this.beaconStopAtMs = nowMs + 3000;
+        }
+        beaconsOn = nowMs < this.beaconStopAtMs;
+      }
+    } else {
+      this.beaconStopAtMs = null;
+      beaconsOn = false;
+    }
+
+    // Update 1s Adoption Beacons (stops 3s after child adopted), 2s±150ms HB, 12s Watchdog, & 3-Beacon Hysteresis
+    for (const n of Object.values(this.nodes)) {
+      if (!n.alive) {
+        n.adoptionBeaconActive = false;
+        continue;
+      }
+      if (!n.timing) {
+        n.timing = {
+          hbIntervalMs: HB_INTERVAL_MS,
+          hbJitterMs: HB_JITTER_MS,
+          hbMissCount: 0,
+          hbMissThreshold: HB_MISS_THRESHOLD,
+          beaconIntervalMs: BEACON_INTERVAL_MS,
+          lastBeaconMs: nowMs,
+          watchdogRemainingMs: CHILD_WATCHDOG_MS,
+          watchdogTimeoutMs: CHILD_WATCHDOG_MS,
+          hysteresisCandidateId: null,
+          hysteresisStreak: 0,
+          hysteresisRequired: HYSTERESIS_CONSECUTIVE_BEACONS,
+        };
+      }
+
+      if (n.role === 'SOURCE' || n.role === 'PARENT') {
+        const readyToAccept =
+          n.cb.state !== 'OPEN' &&
+          n.state !== 'DEAD' &&
+          n.depth < MAX_DEPTH &&
+          this.activeChildLoad(n.nodeId) < LOAD_SHED_RATIO;
+
+        if (beaconsOn && readyToAccept) {
+          n.adoptionBeaconActive = true;
+          n.timing.lastBeaconMs = nowMs;
+          n.lastAction = 'ADOPT BEACON (1s)';
+        } else {
+          n.adoptionBeaconActive = false;
+          n.lastAction = t % 2 === 0 && n.role === 'PARENT' ? 'HB (2s±150ms)' : 'IDLE';
+        }
+      }
+
+      if (n.role.startsWith('CHILD') && n.uplinkParent) {
+        const p = this.nodes[n.uplinkParent];
+        if (p && p.alive && this.linkOk(p.nodeId, n.nodeId)) {
+          n.timing.watchdogRemainingMs = CHILD_WATCHDOG_MS;
+        } else {
+          n.timing.watchdogRemainingMs = Math.max(0, n.timing.watchdogRemainingMs - 1000);
+          if (n.timing.watchdogRemainingMs === 0) n.lastAction = 'WDT 12s EXPIRED';
+        }
+
+        const curScore = this.evaluateCandidate(n.nodeId, n.uplinkParent).score;
+        const { bestId, score } = this.pickBestParent(n.nodeId, new Set(), false);
+        if (bestId && bestId !== n.uplinkParent && score >= curScore + HYSTERESIS_MARGIN) {
+          if (n.timing.hysteresisCandidateId === bestId) {
+            n.timing.hysteresisStreak += 1;
+          } else {
+            n.timing.hysteresisCandidateId = bestId;
+            n.timing.hysteresisStreak = 1;
+          }
+          n.lastAction = `HYST ${n.timing.hysteresisStreak}/${HYSTERESIS_CONSECUTIVE_BEACONS} -> ${bestId}`;
+          if (n.timing.hysteresisStreak >= HYSTERESIS_CONSECUTIVE_BEACONS) {
+            const oldP = n.uplinkParent;
+            n.uplinkParent = bestId;
+            n.depth = this.nodes[bestId].depth + 1;
+            n.timing.hysteresisCandidateId = null;
+            n.timing.hysteresisStreak = 0;
+            n.flapCount += 1;
+            n.lastAction = `REPARENT -> ${bestId}`;
+            this.logs.push(
+              makeLog(t, 'CHILD_REPARENT', `${n.nodeId} switched ${oldP} -> ${bestId} (+15 pts × 3 beacons).`, 'ok')
+            );
+          }
+        } else {
+          n.timing.hysteresisCandidateId = null;
+          n.timing.hysteresisStreak = 0;
+        }
+      }
+    }
+
     this.stepCircuitBreakers(t);
     this.applyDelayRerouting(t);
+
+    if (nowMs > 0 && nowMs % DEPTH_COMPRESS_INTERVAL_MS === 0) {
+      this.compressDepth();
+    }
 
     // Advance sequence numbers on alive nodes
     for (const n of Object.values(this.nodes)) {
@@ -557,18 +677,73 @@ export class DepthAwareRFIDEngine {
       }
     }
 
-    // 2. Child-tier handling
+    // 2. Child-tier handling: RX-only follows Rules 1-6; Bidir uses REPARENT_REQ S(p)
     for (const c of Object.values(this.nodes)) {
       if (!c.role.startsWith('CHILD') || !c.alive) continue;
       const cur = c.uplinkParent ? this.nodes[c.uplinkParent] : undefined;
-      if (
+      const currentOk =
         cur &&
         cur.alive &&
         cur.state !== 'DEAD' &&
         cur.cb.state !== 'OPEN' &&
-        this.linkOk(cur.nodeId, c.nodeId)
-      ) {
-        c.depth = cur.depth + 1;
+        cur.phiStatus !== 'DEAD' &&
+        this.linkOk(cur.nodeId, c.nodeId) &&
+        (c.role === 'CHILD_RX' || this.linkOk(c.nodeId, cur.nodeId));
+
+      if (c.role === 'CHILD_RX') {
+        // Rule 1: Parent classifies RX-only leaf as UNCONFIRMED when no reception evidence
+        c.parentClassification = c.independentEvidence ? 'CONFIRMED' : 'UNCONFIRMED';
+        if (currentOk) {
+          c.depth = cur!.depth + 1;
+          // Rule 6: Network records UNKNOWN until independent evidence arrives
+          c.state = c.independentEvidence ? 'NORMAL' : 'UNKNOWN';
+          continue;
+        }
+
+        // Rule 2: Child C independently enters ORPHAN_RECOVERY when valid Parent beacons stop
+        c.state = 'ORPHAN_RECOVERY';
+        c.lastAction = 'ORPHAN_RECOVERY (listening)';
+
+        // Rules 3 & 4: Listen for backup Parent Adoption Beacon; accept passively without ACK
+        const { bestId, score } = this.pickBestParent(c.nodeId, new Set(), false);
+        const bestParent = bestId ? this.nodes[bestId] : undefined;
+        if (bestId && bestParent && (bestParent.adoptionBeaconActive || bestParent.alive)) {
+          c.uplinkParent = bestId;
+          c.depth = bestParent.depth + 1;
+          c.flapCount += 1;
+          c.lastPacketType = 'PKT_ADOPTION_BEACON';
+          // Rule 6: No ACK sent -> network records UNKNOWN until independent evidence
+          c.independentEvidence = false;
+          c.parentClassification = 'UNCONFIRMED';
+          c.state = 'UNKNOWN';
+          c.lastAction = `PASSIVE JOIN -> ${bestId}`;
+          this.logs.push(
+            makeLog(
+              t,
+              'CHILD_REPARENT',
+              `${c.nodeId} entered ORPHAN_RECOVERY -> passively accepted ${bestId} (d=${c.depth}, S=${score}) without ACK; status=UNKNOWN (Parent: UNCONFIRMED).`,
+              'ok'
+            )
+          );
+        } else {
+          // Rule 5: No valid beacon arrived -> stay in ORPHAN_RECOVERY and keep listening/retrying
+          c.uplinkParent = null;
+          c.state = 'ORPHAN_RECOVERY';
+          c.lastAction = 'ORPHAN_RECOVERY (retrying)';
+          this.logs.push(
+            makeLog(
+              t,
+              'ORPHANED',
+              `${c.nodeId} received NO valid Adoption Beacon -> staying in ORPHAN_RECOVERY & retrying.`,
+              'warn'
+            )
+          );
+        }
+        continue;
+      }
+
+      if (currentOk) {
+        c.depth = cur!.depth + 1;
         continue;
       }
 
@@ -579,13 +754,12 @@ export class DepthAwareRFIDEngine {
         c.depth = this.nodes[bestId].depth + 1;
         c.state = 'NORMAL';
         c.flapCount += 1;
-        c.lastPacketType = c.role === 'CHILD_RX' ? 'PKT_BEACON_RX' : 'PKT_REPARENT_REQ';
-        const mode = c.role === 'CHILD_RX' ? 'Watchdog+Beacon S(p)' : 'REPARENT_REQ S(p)';
+        c.lastPacketType = 'PKT_REPARENT_REQ';
         this.logs.push(
           makeLog(
             t,
             'CHILD_REPARENT',
-            `${c.nodeId} moved ${oldP} -> ${bestId} (d=${c.depth}, S=${score}) via ${mode}.`,
+            `${c.nodeId} moved ${oldP} -> ${bestId} (d=${c.depth}, S=${score}) via REPARENT_REQ S(p).`,
             'ok'
           )
         );
@@ -603,7 +777,165 @@ export class DepthAwareRFIDEngine {
     }
 
     this.recomputeSubtreeDepths();
+    this.syncSubparentRoles(t);
     return this.getSnapshot();
+  }
+
+  private syncSubparentRoles(tick: number): void {
+    for (const n of Object.values(this.nodes)) {
+      if (!n.alive || n.role === 'SOURCE' || n.role === 'CHILD_RX') continue;
+      const childCount = Object.values(this.nodes).filter(
+        (c) => c.alive && c.uplinkParent === n.nodeId
+      ).length;
+      if (childCount > 0 && n.role !== 'PARENT') {
+        n.role = 'PARENT';
+        this.logs.push(
+          makeLog(tick, 'SYSTEM', `${n.nodeId} now has ${childCount} child(ren) -> promoted to Subparent.`, 'info')
+        );
+      } else if (childCount === 0 && n.depth >= 2 && n.role === 'PARENT') {
+        n.role = 'CHILD_BIDIR';
+        this.logs.push(
+          makeLog(tick, 'SYSTEM', `${n.nodeId} has 0 children -> updated to Leaf (Bidirectional).`, 'info')
+        );
+      }
+    }
+  }
+
+  public addNodeAutoConnect(
+    nodeId: string,
+    role: 'CHILD_BIDIR' | 'CHILD_RX',
+    x: number,
+    y: number
+  ): MeshSnapshot {
+    this.tick += 1;
+    const t = this.tick;
+    const xHint = Math.max(4, Math.min(96, (x / 1120) * 100));
+
+    const node: MeshNode = {
+      nodeId,
+      numericId: 0x0200 + Object.keys(this.nodes).length,
+      role,
+      uplinkParent: null,
+      depth: 2,
+      alive: true,
+      txEnabled: role !== 'CHILD_RX',
+      epoch: 1,
+      seqNum: 100,
+      maxChildren: 4,
+      rfRssi: {},
+      brokenLinks: [],
+      state: 'NORMAL',
+      errorRate: 0,
+      flapCount: 0,
+      pdr: 1,
+      phiValue: 0.42,
+      phiStatus: 'HEALTHY',
+      cb: { state: 'CLOSED', errorThreshold: 0.2, cooldownTicks: 3, openSince: 0 },
+      localBufferCount: 0,
+      lastPacketType: role === 'CHILD_RX' ? 'PKT_BEACON_RX' : 'PKT_HB',
+      xHint,
+    };
+    this.nodes[nodeId] = node;
+
+    // Rank nearby alive nodes (depth < MAX_DEPTH) by canvas distance
+    const nearby = Object.values(this.nodes)
+      .filter(
+        (o) =>
+          o.nodeId !== nodeId &&
+          o.alive &&
+          o.depth < MAX_DEPTH &&
+          o.role !== 'CHILD_RX' &&
+          o.cb.state !== 'OPEN'
+      )
+      .map((o) => {
+        const ox = (o.xHint / 100) * 1120;
+        const oy = o.depth * 128 + 70;
+        return { other: o, dist: Math.hypot(x - ox, y - oy) };
+      })
+      .sort((a, b) => a.dist - b.dist)
+      .slice(0, 4);
+
+    for (const { other, dist } of nearby) {
+      const rssi = Math.round(Math.max(-78, Math.min(-54, -54 - dist * 0.05)));
+      other.rfRssi[nodeId] = rssi;
+      if (role !== 'CHILD_RX') {
+        node.rfRssi[other.nodeId] = rssi;
+      }
+    }
+
+    // Attach directly to the nearest node to the drop position (allows intentional overloading demos)
+    const target = nearby[0]?.other ?? null;
+    if (target) {
+      if (target.role === 'CHILD_BIDIR') {
+        target.role = 'PARENT';
+      }
+      node.uplinkParent = target.nodeId;
+      node.depth = target.depth + 1;
+      node.state = 'NORMAL';
+
+      const load = this.activeChildLoad(target.nodeId);
+      if (load >= LOAD_SHED_RATIO) {
+        target.lastPacketType = 'PKT_LOAD_SHED_ALERT';
+        this.logs.push(
+          makeLog(
+            t,
+            'CB_OPEN',
+            `[LOAD_SHED_ALERT] ${target.nodeId} overloaded at ${Math.round(load * 100)}% (>=85% gate).`,
+            'warn'
+          )
+        );
+      }
+    } else {
+      node.state = 'ORPHANED';
+    }
+
+    this.recomputeSubtreeDepths();
+    this.syncSubparentRoles(t);
+    this.logs.push(
+      makeLog(
+        t,
+        'SYSTEM',
+        `Added ${nodeId} (${node.role}) under ${node.uplinkParent ?? 'NONE'} (d=${node.depth}).`,
+        'ok'
+      )
+    );
+    return this.getSnapshot();
+  }
+
+  public confirmRxEvidence(nodeId: string): MeshSnapshot {
+    const n = this.nodes[nodeId];
+    if (!n) return this.getSnapshot();
+    n.independentEvidence = true;
+    n.parentClassification = 'CONFIRMED';
+    if (n.state === 'UNKNOWN') {
+      n.state = 'NORMAL';
+    }
+    n.lastAction = 'EVIDENCE CONFIRMED';
+    this.logs.push(
+      makeLog(
+        this.tick,
+        'SYSTEM',
+        `Independent evidence confirmed for ${nodeId} -> status NORMAL (Parent: CONFIRMED).`,
+        'ok'
+      )
+    );
+    return this.getSnapshot();
+  }
+
+  public removeNode(nodeId: string): MeshSnapshot {
+    const n = this.nodes[nodeId];
+    if (!n || n.role === 'SOURCE') return this.getSnapshot();
+    this.tick += 1;
+    delete this.nodes[nodeId];
+    for (const other of Object.values(this.nodes)) {
+      delete other.rfRssi[nodeId];
+      other.brokenLinks = other.brokenLinks.filter((id) => id !== nodeId);
+      if (other.uplinkParent === nodeId) {
+        other.uplinkParent = null;
+      }
+    }
+    this.logs.push(makeLog(this.tick, 'FAULT_INJECT', `Deleted node ${nodeId} from topology.`, 'warn'));
+    return this.stepTick();
   }
 
   private recomputeSubtreeDepths(): void {
@@ -657,6 +989,7 @@ export class DepthAwareRFIDEngine {
     }
 
     this.recomputeSubtreeDepths();
+    this.syncSubparentRoles(t);
     return this.getSnapshot();
   }
 
@@ -999,6 +1332,7 @@ export class DepthAwareRFIDEngine {
     const ops = this.operationalChildren();
     return {
       tick: this.tick,
+      nowMs: this.tick * 1000,
       nodes: clonedNodes,
       logs: [...this.logs].slice(-80),
       audit: this.auditTopology(),

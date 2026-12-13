@@ -246,24 +246,33 @@ export function createSimulationServer() {
         if (network.nodes.has(body.nodeId)) {
           return sendJson(res, 409, { error: `Node ${body.nodeId} already exists` });
         }
-        const parentNode = body.uplinkParent
-          ? network.nodes.get(body.uplinkParent)
-          : null;
-        const depth =
-          body.depth ?? (parentNode ? parentNode.depth + 1 : body.role === "SOURCE" ? 0 : 1);
+        let node;
+        if (body.autoConnect || !Array.isArray(body.links)) {
+          node = network.addNodeAutoConnect({
+            nodeId: body.nodeId,
+            role: body.role,
+            x: body.x ?? null,
+            y: body.y ?? null,
+            maxChildren: body.maxChildren ?? 4,
+          });
+        } else {
+          const parentNode = body.uplinkParent
+            ? network.nodes.get(body.uplinkParent)
+            : null;
+          const depth =
+            body.depth ?? (parentNode ? parentNode.depth + 1 : body.role === "SOURCE" ? 0 : 1);
 
-        const node = network.addNode({
-          nodeId: body.nodeId,
-          label: body.label || body.nodeId,
-          role: body.role,
-          uplinkParent: body.uplinkParent ?? null,
-          depth,
-          maxChildren: body.maxChildren ?? 4,
-          x: body.x ?? null,
-          y: body.y ?? null,
-        });
+          node = network.addNode({
+            nodeId: body.nodeId,
+            label: body.label || body.nodeId,
+            role: body.role,
+            uplinkParent: body.uplinkParent ?? null,
+            depth,
+            maxChildren: body.maxChildren ?? 4,
+            x: body.x ?? null,
+            y: body.y ?? null,
+          });
 
-        if (Array.isArray(body.links)) {
           for (const link of body.links) {
             if (network.nodes.has(link.targetId)) {
               network.connectRf(
@@ -274,9 +283,10 @@ export function createSimulationServer() {
               );
             }
           }
+          network.syncSubparentRoles();
         }
         const snapshot = broadcastState();
-        return sendJson(res, 201, { node: node.toJSON(network), snapshot });
+        return sendJson(res, 201, { node: node.toJSON(network), ...snapshot });
       }
 
       // Node candidate S(p) scores
@@ -332,6 +342,14 @@ export function createSimulationServer() {
           }
           if (typeof body.x === "number") node.x = body.x;
           if (typeof body.y === "number") node.y = body.y;
+          if (typeof body.independentEvidence === "boolean") {
+            node.independentEvidence = body.independentEvidence;
+            node.parentClassification = body.independentEvidence ? "CONFIRMED" : "UNCONFIRMED";
+            if (body.independentEvidence && node.state === "UNKNOWN") {
+              node.state = "NORMAL";
+              node.lastAction = "EVIDENCE CONFIRMED";
+            }
+          }
 
           if (body.autoRecover !== false) {
             network.handleFailuresAndRecover();
@@ -347,7 +365,7 @@ export function createSimulationServer() {
           network.removeNode(nodeId);
           network.handleFailuresAndRecover();
           const snapshot = broadcastState();
-          return sendJson(res, 200, { deleted: nodeId, snapshot });
+          return sendJson(res, 200, { deleted: nodeId, ...snapshot });
         }
       }
 

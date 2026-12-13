@@ -62,28 +62,46 @@ export class PhiAccrualMonitor {
 
 /**
  * Adaptive Circuit Breaker for Parent Nodes
+ * Trips OPEN if errorRate > 20% over a 10s window; recovers after 30s delay.
  */
 export class CircuitBreaker {
-  constructor(errorThreshold = 0.2, cooldownTicks = 3) {
+  constructor(
+    errorThreshold = 0.2,
+    errorWindowMs = 10000,
+    recoveryDelayMs = 30000
+  ) {
     this.state = CB_STATE.CLOSED;
     this.errorThreshold = errorThreshold;
-    this.cooldownTicks = cooldownTicks;
-    this.openSince = 0;
+    this.errorWindowMs = errorWindowMs;
+    this.recoveryDelayMs = recoveryDelayMs;
+    this.openSinceMs = 0;
+    this.highErrorSinceMs = null;
   }
 
-  update(errorRate, tick) {
-    if (this.state === CB_STATE.CLOSED && errorRate > this.errorThreshold) {
-      this.state = CB_STATE.OPEN;
-      this.openSince = tick;
+  update(errorRate, nowMs) {
+    if (this.state === CB_STATE.CLOSED) {
+      if (errorRate > this.errorThreshold) {
+        if (this.highErrorSinceMs === null) {
+          this.highErrorSinceMs = nowMs;
+        }
+        // Trip OPEN immediately on >= 40% burst or once >20% persists over 10s window
+        if (errorRate >= 0.4 || nowMs - this.highErrorSinceMs >= this.errorWindowMs) {
+          this.state = CB_STATE.OPEN;
+          this.openSinceMs = nowMs;
+          this.highErrorSinceMs = null;
+        }
+      } else {
+        this.highErrorSinceMs = null;
+      }
     } else if (
       this.state === CB_STATE.OPEN &&
-      tick - this.openSince >= this.cooldownTicks
+      nowMs - this.openSinceMs >= this.recoveryDelayMs
     ) {
       this.state = CB_STATE.HALF_OPEN;
     } else if (this.state === CB_STATE.HALF_OPEN) {
       this.state = errorRate <= this.errorThreshold ? CB_STATE.CLOSED : CB_STATE.OPEN;
       if (this.state === CB_STATE.OPEN) {
-        this.openSince = tick;
+        this.openSinceMs = nowMs;
       }
     }
     return this.state;
@@ -93,8 +111,9 @@ export class CircuitBreaker {
     return {
       state: this.state,
       errorThreshold: this.errorThreshold,
-      cooldownTicks: this.cooldownTicks,
-      openSince: this.openSince,
+      errorWindowMs: this.errorWindowMs,
+      recoveryDelayMs: this.recoveryDelayMs,
+      openSinceMs: this.openSinceMs,
     };
   }
 }

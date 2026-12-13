@@ -20,6 +20,9 @@ export type BackendCommand =
   | { action: 'toggle_node'; nodeId: string }
   | { action: 'toggle_degraded'; nodeId: string }
   | { action: 'set_node_metrics'; nodeId: string; errorRate: number; delayPct: number | null }
+  | { action: 'add_node'; nodeId: string; role: 'CHILD_BIDIR' | 'CHILD_RX'; x: number; y: number }
+  | { action: 'delete_node'; nodeId: string }
+  | { action: 'confirm_rx_evidence'; nodeId: string }
   | { action: 'toggle_link'; a: string; b: string };
 
 interface BackendNodeRaw {
@@ -49,6 +52,11 @@ interface BackendNodeRaw {
     phi: number;
   };
   localBufferCount?: number;
+  lastAction?: string;
+  adoptionBeaconActive?: boolean;
+  parentClassification?: 'UNCONFIRMED' | 'CONFIRMED';
+  independentEvidence?: boolean;
+  timing?: MeshNode['timing'];
   rfRssi?: Record<string, number>;
   brokenLinks?: string[];
 }
@@ -63,6 +71,7 @@ interface BackendLogRaw {
 
 interface BackendSnapshotData {
   tick: number;
+  nowMs?: number;
   nodes: BackendNodeRaw[];
   logs?: BackendLogRaw[];
   audit?: {
@@ -177,6 +186,11 @@ function normalizeSnapshot(raw: BackendSnapshotData): MeshSnapshot {
       },
       localBufferCount: n.localBufferCount ?? 0,
       lastPacketType,
+      lastAction: n.lastAction,
+      adoptionBeaconActive: n.adoptionBeaconActive ?? false,
+      parentClassification: n.parentClassification,
+      independentEvidence: n.independentEvidence,
+      timing: n.timing,
       xHint,
     };
   }
@@ -194,6 +208,7 @@ function normalizeSnapshot(raw: BackendSnapshotData): MeshSnapshot {
 
   return {
     tick: raw.tick,
+    nowMs: raw.nowMs ?? (raw.tick ?? 0) * 1000,
     nodes: nodesMap,
     logs,
     audit: raw.audit ?? {
@@ -332,6 +347,29 @@ export class MeshBackendAdapter {
         return patch(`/api/nodes/${encodeURIComponent(cmd.nodeId)}`, {
           errorRate: cmd.errorRate,
           delayPct: cmd.delayPct,
+        });
+      }
+      case 'add_node': {
+        return post('/api/nodes', {
+          nodeId: cmd.nodeId,
+          role: cmd.role,
+          x: cmd.x,
+          y: cmd.y,
+          autoConnect: true,
+        });
+      }
+      case 'delete_node': {
+        const res = await fetch(
+          `${this.httpBase}/api/nodes/${encodeURIComponent(cmd.nodeId)}`,
+          { method: 'DELETE' }
+        );
+        if (!res.ok) return null;
+        const data = (await res.json()) as BackendSnapshotData;
+        return Array.isArray(data.nodes) ? normalizeSnapshot(data) : null;
+      }
+      case 'confirm_rx_evidence': {
+        return patch(`/api/nodes/${encodeURIComponent(cmd.nodeId)}`, {
+          independentEvidence: true,
         });
       }
       case 'toggle_link': {

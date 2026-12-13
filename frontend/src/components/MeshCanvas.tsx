@@ -7,6 +7,7 @@ interface MeshCanvasProps {
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string | null) => void;
   onToggleLink: (a: string, b: string) => void;
+  onAddNode?: (nodeId: string, role: 'CHILD_BIDIR' | 'CHILD_RX', x: number, y: number) => void;
 }
 
 const BASE_W = 1120;
@@ -52,11 +53,18 @@ function getNodeVisual(node: MeshNode): NodeVisual {
       dashed: true,
     };
   }
-  if (node.state === 'BRIDGED' || node.state === 'DEGRADED') {
+  if (
+    node.state === 'BRIDGED' ||
+    node.state === 'DEGRADED' ||
+    node.state === 'ORPHAN_RECOVERY' ||
+    node.state === 'UNKNOWN' ||
+    node.state === 'UNCONFIRMED'
+  ) {
     return {
       border: 'var(--warn)',
       fill: 'var(--warn-tint)',
       dot: 'var(--warn)',
+      dashed: node.state === 'ORPHAN_RECOVERY' || node.state === 'UNKNOWN',
     };
   }
   return {
@@ -91,6 +99,7 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
   selectedNodeId,
   onSelectNode,
   onToggleLink,
+  onAddNode,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -373,8 +382,117 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
     };
   };
 
+  const childCountMap = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const n of nodes) {
+      if (n.alive && n.uplinkParent) {
+        counts[n.uplinkParent] = (counts[n.uplinkParent] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [nodes]);
+
+  const nextNewNodeId = useCallback(
+    (role: 'CHILD_BIDIR' | 'CHILD_RX') => {
+      let idx = nodes.length + 1;
+      const prefix = role === 'CHILD_RX' ? 'N_RX_' : 'N_';
+      while (snapshot.nodes[`${prefix}${idx}`]) {
+        idx += 1;
+      }
+      return `${prefix}${idx}`;
+    },
+    [nodes.length, snapshot.nodes]
+  );
+
+  const handleCanvasDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    const role = e.dataTransfer.getData('application/fatesplit-node-role') as
+      | 'CHILD_BIDIR'
+      | 'CHILD_RX'
+      | '';
+    if (!role || !onAddNode) return;
+    e.preventDefault();
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const wx = (e.clientX - rect.left - pan.x) / zoom;
+    const wy = (e.clientY - rect.top - pan.y) / zoom;
+    const newId = nextNewNodeId(role);
+    setCustomPos((prev) => ({ ...prev, [newId]: { x: wx, y: wy } }));
+    onAddNode(newId, role, wx, wy);
+  };
+
   return (
-    <div ref={containerRef} className="canvas-viewport">
+    <div
+      ref={containerRef}
+      className="canvas-viewport"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('application/fatesplit-node-role')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+        }
+      }}
+      onDrop={handleCanvasDrop}
+    >
+      {/* Drag-and-Drop New Node Palette */}
+      {onAddNode && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 12,
+            left: 12,
+            zIndex: 12,
+            display: 'flex',
+            gap: 6,
+            alignItems: 'center',
+            background: 'rgba(15, 20, 26, 0.9)',
+            border: '1px solid var(--border)',
+            borderRadius: 8,
+            padding: '5px 8px',
+            backdropFilter: 'blur(6px)',
+          }}
+        >
+          <span
+            className="mono"
+            style={{ fontSize: 10, color: 'var(--text-muted)', marginRight: 2 }}
+          >
+            ADD NODE (DRAG):
+          </span>
+          <button
+            type="button"
+            className="hud-btn"
+            draggable
+            onDragStart={(e) => {
+              e.dataTransfer.setData('application/fatesplit-node-role', 'CHILD_BIDIR');
+              e.dataTransfer.effectAllowed = 'copy';
+            }}
+            onClick={() => {
+              const id = nextNewNodeId('CHILD_BIDIR');
+              onAddNode(id, 'CHILD_BIDIR', 560, 326);
+            }}
+            title="Drag onto canvas (or click) to add a new Bidirectional node"
+            style={{ cursor: 'grab' }}
+          >
+            + Bidir
+          </button>
+          <button
+            type="button"
+            className="hud-btn"
+            draggable
+            onDragStart={(e) => {
+              e.dataTransfer.setData('application/fatesplit-node-role', 'CHILD_RX');
+              e.dataTransfer.effectAllowed = 'copy';
+            }}
+            onClick={() => {
+              const id = nextNewNodeId('CHILD_RX');
+              onAddNode(id, 'CHILD_RX', 660, 454);
+            }}
+            title="Drag onto canvas (or click) to add a new RX-Only node"
+            style={{ cursor: 'grab' }}
+          >
+            + RX
+          </button>
+        </div>
+      )}
+
       {/* Compact Floating Zoom Toolbar */}
       <div className="camera-hud">
         <button
@@ -745,6 +863,57 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                 }}
                 onMouseLeave={() => setTooltip(null)}
               >
+                {/* 1s Visual Adoption Beacon Ring (only when a parent died & this neighbor is ready to accept) */}
+                {node.alive && node.adoptionBeaconActive && !reducedMotion && (
+                  <rect
+                    x={-2}
+                    y={-2}
+                    width={NODE_W + 4}
+                    height={NODE_H + 4}
+                    rx={10}
+                    fill="none"
+                    stroke={node.role === 'SOURCE' ? 'var(--accent)' : 'var(--ok)'}
+                    strokeWidth={1.2}
+                    opacity={0.5}
+                  >
+                    <animate
+                      attributeName="x"
+                      from="-2"
+                      to="-14"
+                      dur="1s"
+                      repeatCount="indefinite"
+                    />
+                    <animate
+                      attributeName="y"
+                      from="-2"
+                      to="-14"
+                      dur="1s"
+                      repeatCount="indefinite"
+                    />
+                    <animate
+                      attributeName="width"
+                      from={NODE_W + 4}
+                      to={NODE_W + 28}
+                      dur="1s"
+                      repeatCount="indefinite"
+                    />
+                    <animate
+                      attributeName="height"
+                      from={NODE_H + 4}
+                      to={NODE_H + 28}
+                      dur="1s"
+                      repeatCount="indefinite"
+                    />
+                    <animate
+                      attributeName="opacity"
+                      from="0.65"
+                      to="0"
+                      dur="1s"
+                      repeatCount="indefinite"
+                    />
+                  </rect>
+                )}
+
                 {isSelected && (
                   <rect
                     x={-4}
@@ -796,11 +965,13 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                 >
                   {node.role === 'CHILD_RX'
                     ? 'RX only'
-                    : node.role === 'CHILD_BIDIR'
-                    ? 'Bidirectional'
                     : node.role === 'SOURCE'
                     ? 'Source'
-                    : 'Parent'}
+                    : node.role === 'PARENT' && (childCountMap[node.nodeId] ?? 0) > 0 && node.depth >= 2
+                    ? 'Subparent'
+                    : node.role === 'PARENT' && node.depth <= 1
+                    ? 'Parent'
+                    : 'Bidirectional'}
                 </text>
 
                 <text
@@ -851,6 +1022,42 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                     </g>
                   );
                 })()}
+
+                {/* Live Action Pill (easy-to-read visual status of Beacon / HB / CB / Reparent) */}
+                {node.lastAction && node.lastAction !== 'IDLE' && (
+                  <g transform={`translate(0, ${NODE_H + 5})`}>
+                    <rect
+                      x={0}
+                      y={0}
+                      width={NODE_W}
+                      height={15}
+                      rx={4}
+                      fill="rgba(11, 15, 20, 0.92)"
+                      stroke={
+                        node.lastAction.includes('CB') ||
+                        node.lastAction.includes('MISS') ||
+                        node.lastAction.includes('WDT')
+                          ? 'var(--fault)'
+                          : node.lastAction.includes('HYST') || node.lastAction.includes('BRIDGE')
+                          ? 'var(--warn)'
+                          : 'var(--border)'
+                      }
+                      strokeWidth={0.9}
+                    />
+                    <text
+                      x={NODE_W / 2}
+                      y={10.5}
+                      textAnchor="middle"
+                      fill="#e2e8f0"
+                      fontSize={9}
+                      fontFamily="var(--font-mono)"
+                    >
+                      {node.lastAction.length > 20
+                        ? `${node.lastAction.slice(0, 19)}…`
+                        : node.lastAction}
+                    </text>
+                  </g>
+                )}
 
                 {/* Single Point of Failure Indicator */}
                 {isAp && (

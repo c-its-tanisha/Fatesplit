@@ -10,6 +10,8 @@ interface InspectorPanelProps {
   onToggleDegraded: (nodeId: string) => void;
   onUpdateMetrics: (nodeId: string, errorRate: number, delayPct: number | null) => void;
   onToggleUplink: (a: string, b: string) => void;
+  onDeleteNode?: (nodeId: string) => void;
+  onConfirmEvidence?: (nodeId: string) => void;
 }
 
 function formatStateLabel(state: string): string {
@@ -87,6 +89,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onToggleDegraded,
   onUpdateMetrics,
   onToggleUplink,
+  onDeleteNode,
+  onConfirmEvidence,
 }) => {
   if (!node) {
     return (
@@ -188,6 +192,24 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 onClick={() => onToggleUplink(node.uplinkParent!, node.nodeId)}
               >
                 {uplinkBroken ? 'Reconnect' : 'Cut link'} to {node.uplinkParent}
+              </button>
+            )}
+            {onDeleteNode && (
+              <button
+                className="ctrl-btn danger"
+                onClick={() => onDeleteNode(node.nodeId)}
+                title="Delete this node from the mesh"
+              >
+                Delete node
+              </button>
+            )}
+            {node.role === 'CHILD_RX' && !node.independentEvidence && onConfirmEvidence && (
+              <button
+                className="ctrl-btn primary"
+                onClick={() => onConfirmEvidence(node.nodeId)}
+                title="Confirm independent operational evidence for this RX-only leaf"
+              >
+                Confirm evidence
               </button>
             )}
           </div>
@@ -345,6 +367,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               {formatRoleLabel(node.role)} · L{node.depth}
             </span>
           </div>
+          {node.role === 'CHILD_RX' && (
+            <div className="kv-item">
+              <span className="kv-k">Parent / Net status</span>
+              <span className="kv-v" style={{ color: node.independentEvidence ? 'var(--ok)' : 'var(--warn)' }}>
+                {node.parentClassification ?? 'UNCONFIRMED'} / {node.independentEvidence ? 'CONFIRMED' : 'UNKNOWN'}
+              </span>
+            </div>
+          )}
           <div className="kv-item">
             <span className="kv-k">Connected via</span>
             <span className="kv-v">{node.uplinkParent ?? 'Main hub'}</span>
@@ -393,6 +423,53 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           </div>
         )}
+
+        {/* Timing & Watchdog Parameters */}
+        <div
+          style={{
+            marginTop: 12,
+            paddingTop: 10,
+            borderTop: '1px solid var(--border)',
+            display: 'grid',
+            gap: 4,
+            fontSize: 11,
+          }}
+        >
+          <div className="section-title" style={{ marginBottom: 2 }}>
+            TIMING &amp; WATCHDOG
+          </div>
+          <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)' }}>
+            <span>Heartbeat (2s ±150ms):</span>
+            <span style={{ color: 'var(--text)' }}>
+              Missed {node.timing?.hbMissCount ?? 0}/{node.timing?.hbMissThreshold ?? 3}
+            </span>
+          </div>
+          <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)' }}>
+            <span>Beacon (1s) / Watchdog:</span>
+            <span style={{ color: 'var(--text)' }}>
+              {Math.round((node.timing?.watchdogRemainingMs ?? 12000) / 1000)}s / 12s
+            </span>
+          </div>
+          <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)' }}>
+            <span>Phi (&gt;3 DEG / &gt;8 DEAD):</span>
+            <span style={{ color: phiDotColor }}>{node.phiValue.toFixed(2)}</span>
+          </div>
+          <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)' }}>
+            <span>CB (20%/10s · Rec 30s):</span>
+            <span style={{ color: cbDotColor }}>{node.cb.state}</span>
+          </div>
+          <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)' }}>
+            <span>Hysteresis (+15 × 3 bcn):</span>
+            <span style={{ color: 'var(--text)' }}>
+              {node.timing?.hysteresisStreak ?? 0}/3
+              {node.timing?.hysteresisCandidateId ? ` → ${node.timing.hysteresisCandidateId}` : ''}
+            </span>
+          </div>
+          <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)' }}>
+            <span>Depth Compress:</span>
+            <span style={{ color: 'var(--text)' }}>every 60s</span>
+          </div>
+        </div>
       </div>
 
       {/* Backup Parent Options */}
