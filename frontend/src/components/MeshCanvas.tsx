@@ -13,6 +13,8 @@ const BASE_W = 1120;
 const BASE_H = 560;
 const NODE_W = 136;
 const NODE_H = 66;
+const SCISSOR_CURSOR =
+  `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='%23FF5C5C' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='6' cy='6' r='3'/%3E%3Ccircle cx='6' cy='18' r='3'/%3E%3Cline x1='20' y1='4' x2='8.12' y2='15.88'/%3E%3Cline x1='14.47' y1='14.48' x2='20' y2='20'/%3E%3Cline x1='8.12' y1='8.12' x2='12' y2='12'/%3E%3C/svg%3E") 12 12, crosshair`;
 const DEPTH_Y: Record<number, number> = {
   0: 70,
   1: 196,
@@ -100,6 +102,7 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [customPos, setCustomPos] = useState<Record<string, { x: number; y: number }>>({});
   const [helpOpen, setHelpOpen] = useState<boolean>(false);
+  const [hoveredLinkKey, setHoveredLinkKey] = useState<string | null>(null);
   const [tooltip, setTooltip] = useState<TooltipData | null>(null);
   const [reducedMotion, setReducedMotion] = useState<boolean>(false);
   const hasAutoFitRef = useRef<boolean>(false);
@@ -232,12 +235,12 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
     }
   }, [viewportSize.w, viewportSize.h]);
 
-  // Selected node's uplink path to SRC
-  const { pathNodes, pathLinks } = useMemo(() => {
+  // Selected node's uplink links to SRC
+  const pathLinks = useMemo(() => {
     const pNodes = new Set<string>();
     const pLinks = new Set<string>();
     if (!selectedNodeId || !snapshot.nodes[selectedNodeId]) {
-      return { pathNodes: pNodes, pathLinks: pLinks };
+      return pLinks;
     }
     let cur: string | null = selectedNodeId;
     while (cur && !pNodes.has(cur)) {
@@ -248,7 +251,7 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
       }
       cur = parentId;
     }
-    return { pathNodes: pNodes, pathLinks: pLinks };
+    return pLinks;
   }, [selectedNodeId, snapshot.nodes]);
 
   const rfLinks = useMemo(() => {
@@ -430,21 +433,21 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
             <>
               <div className="tooltip-title">{tooltip.node.nodeId}</div>
               <div className="tooltip-row">
-                <span>Depth</span>
-                <span className="mono">{tooltip.node.depth}</span>
+                <span>Layer</span>
+                <span className="mono">L{tooltip.node.depth}</span>
               </div>
               <div className="tooltip-row">
-                <span>Parent</span>
-                <span className="mono">{tooltip.node.uplinkParent ?? 'None'}</span>
+                <span>Connected via</span>
+                <span className="mono">{tooltip.node.uplinkParent ?? 'Main hub'}</span>
               </div>
               <div className="tooltip-row">
-                <span>RSSI</span>
+                <span>Signal</span>
                 <span className="mono">
                   {tooltip.uplinkRssi !== undefined ? `${tooltip.uplinkRssi} dBm` : '—'}
                 </span>
               </div>
               <div className="tooltip-row">
-                <span>PDR</span>
+                <span>Delivery</span>
                 <span className="mono">{Math.round(tooltip.node.pdr * 100)}%</span>
               </div>
             </>
@@ -595,20 +598,25 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
               }
             }
 
-            const dimmed = selectedNodeId && !onSelectedPath && !broken ? 0.35 : baseOpacity;
+            const isHovered = hoveredLinkKey === key;
+            const highlightColor = broken ? 'var(--ok)' : 'var(--fault)';
+            const finalStroke = isHovered ? highlightColor : stroke;
+            const finalWidth = isHovered ? Math.max(strokeWidth + 1.2, 3) : strokeWidth;
+            const finalOpacity = isHovered ? 1 : baseOpacity;
             const childForTip = na.uplinkParent === b ? na : nb;
             const parentForTip = na.uplinkParent === b ? nb : na;
 
             return (
               <g
                 key={key}
-                style={{ cursor: 'pointer' }}
-                opacity={dimmed}
+                style={{ cursor: SCISSOR_CURSOR }}
+                opacity={finalOpacity}
                 onClick={(e) => {
                   e.stopPropagation();
                   if (!dragRef.current.moved) onToggleLink(a, b);
                 }}
                 onMouseEnter={(e) => {
+                  setHoveredLinkKey(key);
                   const pos = localMousePos(e);
                   setTooltip({
                     kind: 'link',
@@ -622,7 +630,10 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                     pdr: childForTip.pdr,
                   });
                 }}
-                onMouseLeave={() => setTooltip(null)}
+                onMouseLeave={() => {
+                  setHoveredLinkKey(null);
+                  setTooltip(null);
+                }}
               >
                 <line
                   x1={pa.x}
@@ -637,8 +648,8 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                   y1={pa.y}
                   x2={pb.x}
                   y2={pb.y}
-                  stroke={stroke}
-                  strokeWidth={strokeWidth}
+                  stroke={finalStroke}
+                  strokeWidth={finalWidth}
                   strokeDasharray={dash}
                 />
 
@@ -669,7 +680,7 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                   </>
                 )}
 
-                {(isActiveUplink || onSelectedPath || broken) && (
+                {(isActiveUplink || onSelectedPath || broken || isHovered) && (
                   <g transform={`translate(${mx}, ${my})`}>
                     <rect
                       x={-26}
@@ -678,14 +689,22 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                       height={20}
                       rx={4}
                       fill="var(--panel)"
-                      stroke={broken ? 'var(--fault)' : onSelectedPath ? 'var(--accent)' : 'var(--border)'}
-                      strokeWidth={1}
+                      stroke={
+                        isHovered
+                          ? highlightColor
+                          : broken
+                          ? 'var(--fault)'
+                          : onSelectedPath
+                          ? 'var(--accent)'
+                          : 'var(--border)'
+                      }
+                      strokeWidth={isHovered ? 1.5 : 1}
                     />
                     <text
                       x={0}
                       y={4}
                       textAnchor="middle"
-                      fill={broken ? 'var(--fault)' : 'var(--text)'}
+                      fill={isHovered ? highlightColor : broken ? 'var(--fault)' : 'var(--text)'}
                       fontSize={12}
                       fontFamily="var(--font-mono)"
                     >
@@ -702,10 +721,8 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
             const pos = coords[node.nodeId];
             if (!pos) return null;
             const isSelected = node.nodeId === selectedNodeId;
-            const onSelectedPath = pathNodes.has(node.nodeId);
             const vis = getNodeVisual(node);
             const isAp = apSet.has(node.nodeId);
-            const opacity = selectedNodeId && !onSelectedPath ? 0.35 : 1;
             const parentNode = node.uplinkParent ? snapshot.nodes[node.uplinkParent] : undefined;
             const uplinkRssi = parentNode ? parentNode.rfRssi[node.nodeId] : undefined;
 
@@ -714,7 +731,7 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
                 key={node.nodeId}
                 transform={`translate(${pos.x - NODE_W / 2}, ${pos.y - NODE_H / 2})`}
                 style={{ cursor: 'move' }}
-                opacity={opacity}
+                opacity={1}
                 onMouseDown={(e) => handleNodeMouseDown(e, node.nodeId, pos.x, pos.y)}
                 onMouseEnter={(e) => {
                   const tp = localMousePos(e);
@@ -869,19 +886,19 @@ export const MeshCanvas: React.FC<MeshCanvasProps> = ({
       <div className="canvas-legend">
         <div className="legend-item">
           <span className="legend-line" style={{ background: 'var(--ok)' }} />
-          <span>Active uplink</span>
+          <span>Active connection</span>
         </div>
         <div className="legend-item">
           <span className="legend-line dashed-amber" />
-          <span>Bridged / isolated</span>
+          <span>Backup / offline</span>
         </div>
         <div className="legend-item">
           <span className="legend-line dashed-red" />
-          <span>Dead / cut link</span>
+          <span>Cut link</span>
         </div>
         <div className="legend-item">
           <span style={{ color: 'var(--warn)', fontWeight: 600 }}>SPOF</span>
-          <span>Single point of failure</span>
+          <span>Critical device</span>
         </div>
       </div>
     </div>

@@ -13,10 +13,69 @@ interface InspectorPanelProps {
 }
 
 function formatStateLabel(state: string): string {
-  return state
-    .toLowerCase()
-    .replace(/_/g, ' ')
-    .replace(/^\w/, (c) => c.toUpperCase());
+  switch (state) {
+    case 'NORMAL':
+      return 'Healthy';
+    case 'DEGRADED':
+      return 'Unstable';
+    case 'DEAD':
+      return 'Offline';
+    case 'BRIDGED':
+      return 'Rerouted';
+    case 'ISOLATED_LOCAL':
+      return 'Saving locally';
+    case 'ORPHANED':
+      return 'No parent';
+    case 'REBOOTED':
+      return 'Restarting';
+    case 'FENCED':
+      return 'Syncing';
+    default:
+      return state
+        .toLowerCase()
+        .replace(/_/g, ' ')
+        .replace(/^\w/, (c) => c.toUpperCase());
+  }
+}
+
+function formatRoleLabel(role: string): string {
+  switch (role) {
+    case 'SOURCE':
+      return 'Main hub';
+    case 'PARENT':
+      return 'Relay parent';
+    case 'CHILD_BIDIR':
+      return 'Send & receive';
+    case 'CHILD_RX':
+      return 'Receive only';
+    default:
+      return role;
+  }
+}
+
+function formatBreakerLabel(state: string): string {
+  switch (state) {
+    case 'CLOSED':
+      return 'Allowing';
+    case 'OPEN':
+      return 'Paused';
+    case 'HALF_OPEN':
+      return 'Testing';
+    default:
+      return state;
+  }
+}
+
+function formatRejectReason(reason?: string): string {
+  if (!reason) return 'Unavailable';
+  if (reason === 'NODE_DEAD') return 'Offline';
+  if (reason === 'CB_OPEN') return 'Paused (errors)';
+  if (reason.startsWith('DEPTH>=')) return 'Too far from hub';
+  if (reason === 'LOOP_DETECTED') return 'Would cause loop';
+  if (reason === 'LINK_BROKEN' || reason === 'UPLINK_BROKEN') return 'Link cut';
+  if (reason.startsWith('RSSI')) return 'Signal too weak';
+  if (reason.startsWith('LOAD')) return 'Too full (85%+)';
+  return reason;
 }
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
@@ -33,10 +92,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     return (
       <aside className="inspector-pane">
         <div className="pane-section">
-          <div className="inspector-node-title">Node inspector</div>
-          <p style={{ color: 'var(--text-muted)', fontSize: 13, marginTop: 8, lineHeight: 1.5 }}>
-            Click any node on the topology canvas to inspect its telemetry, uplink path, S(p) parent
-            candidates, and wire frame.
+          <div className="inspector-node-title">Device details</div>
+          <p style={{ color: 'var(--text-muted)', fontSize: 13, marginTop: 8, lineHeight: 1.55 }}>
+            Click any device on the map to see how healthy it is, which parent it connects through,
+            and what backup paths it can use if something fails.
+          </p>
+          <p style={{ color: 'var(--text-muted)', fontSize: 12.5, marginTop: 10, lineHeight: 1.55 }}>
+            Tip: hover over any line to cut or restore that connection with the scissor tool.
           </p>
         </div>
       </aside>
@@ -83,15 +145,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const pdrDotColor =
     node.pdr < 0.7 ? 'var(--fault)' : node.pdr < 0.9 ? 'var(--warn)' : 'var(--ok)';
 
+  const uplinkBroken =
+    node.uplinkParent !== null &&
+    (node.brokenLinks.includes(node.uplinkParent) || false);
+
   return (
     <aside className="inspector-pane">
-      {/* Header: Large name, muted mono address, small dot-pill */}
+      {/* Header: Large name, muted mono address, plain-English status pill */}
       <div className="pane-section">
         <div className="section-hdr" style={{ alignItems: 'flex-start', marginBottom: 10 }}>
           <div>
             <div className="inspector-node-title">{node.nodeId}</div>
             <div className="inspector-addr">
-              0x{node.numericId.toString(16).padStart(4, '0').toUpperCase()}
+              ID 0x{node.numericId.toString(16).padStart(4, '0').toUpperCase()}
             </div>
           </div>
           <span className="status-pill">
@@ -106,14 +172,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               className={`ctrl-btn ${node.alive ? 'danger' : 'primary'}`}
               onClick={() => onToggleAlive(node.nodeId)}
             >
-              {node.alive ? 'Kill node' : 'Reboot node'}
+              {node.alive ? 'Simulate crash' : 'Restart device'}
             </button>
             {node.role === 'PARENT' && node.alive && (
               <button
                 className={`ctrl-btn ${node.errorRate > 0.2 ? 'primary' : ''}`}
                 onClick={() => onToggleDegraded(node.nodeId)}
               >
-                {node.errorRate > 0.2 ? 'Clear 40% error' : 'Trip circuit breaker'}
+                {node.errorRate > 0.2 ? 'Fix errors' : 'Simulate high errors'}
               </button>
             )}
             {node.uplinkParent && (
@@ -121,7 +187,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 className="ctrl-btn"
                 onClick={() => onToggleUplink(node.uplinkParent!, node.nodeId)}
               >
-                Toggle {node.uplinkParent} ↔ {node.nodeId}
+                {uplinkBroken ? 'Reconnect' : 'Cut link'} to {node.uplinkParent}
               </button>
             )}
           </div>
@@ -218,69 +284,73 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
       </div>
 
-      {/* Telemetry Hierarchy: 3 Hero Metrics + Compact 2-Col KV List */}
+      {/* Health Summary: 3 plain-English hero metrics + compact KV list */}
       <div className="pane-section">
         <div className="section-hdr">
-          <span className="section-title">Node telemetry</span>
-          <span className="section-meta">{node.flapCount} flaps</span>
+          <span className="section-title">Device health</span>
+          <span className="section-meta">
+            {node.flapCount === 0
+              ? 'Stable'
+              : `Switched ${node.flapCount} ${node.flapCount === 1 ? 'time' : 'times'}`}
+          </span>
         </div>
 
         <div className="hero-metrics">
-          <div className="hero-metric">
+          <div
+            className="hero-metric"
+            title="Packet Delivery Rate: percentage of messages delivered cleanly"
+          >
             <div className="hero-metric-label">
               <span className="status-dot" style={{ background: pdrDotColor }} />
-              <span>PDR</span>
+              <span>Delivery</span>
             </div>
             <div className="hero-metric-val">{Math.round(node.pdr * 100)}%</div>
           </div>
 
-          <div className="hero-metric">
+          <div
+            className="hero-metric"
+            title="Phi Accrual score: higher numbers mean missed check-ins (8+ = offline)"
+          >
             <div className="hero-metric-label">
               <span className="status-dot" style={{ background: phiDotColor }} />
-              <span>Phi accrual</span>
-            </div>
-            <div className="hero-metric-val">{node.phiValue.toFixed(2)}</div>
-          </div>
-
-          <div className="hero-metric">
-            <div className="hero-metric-label">
-              <span className="status-dot" style={{ background: cbDotColor }} />
-              <span>Breaker</span>
+              <span>Heartbeat</span>
             </div>
             <div className="hero-metric-val" style={{ fontSize: 16, paddingTop: 4 }}>
-              {formatStateLabel(node.cb.state)}
+              {node.phiStatus === 'DEAD'
+                ? 'Offline'
+                : node.phiStatus === 'DEGRADED'
+                ? 'Slow'
+                : 'Good'}
+            </div>
+          </div>
+
+          <div
+            className="hero-metric"
+            title="Circuit breaker: automatically pauses new connections if errors exceed 20%"
+          >
+            <div className="hero-metric-label">
+              <span className="status-dot" style={{ background: cbDotColor }} />
+              <span>Traffic</span>
+            </div>
+            <div className="hero-metric-val" style={{ fontSize: 16, paddingTop: 4 }}>
+              {formatBreakerLabel(node.cb.state)}
             </div>
           </div>
         </div>
 
         <div className="kv-list">
           <div className="kv-item">
-            <span className="kv-k">Role and depth</span>
+            <span className="kv-k">Role / layer</span>
             <span className="kv-v">
-              {formatStateLabel(node.role)} · d{node.depth}
+              {formatRoleLabel(node.role)} · L{node.depth}
             </span>
           </div>
           <div className="kv-item">
-            <span className="kv-k">Uplink parent</span>
-            <span className="kv-v">{node.uplinkParent ?? 'Root'}</span>
+            <span className="kv-k">Connected via</span>
+            <span className="kv-v">{node.uplinkParent ?? 'Main hub'}</span>
           </div>
           <div className="kv-item">
-            <span className="kv-k">Epoch / sequence</span>
-            <span className="kv-v">
-              e{node.epoch} · #{node.seqNum}
-            </span>
-          </div>
-          <div className="kv-item">
-            <span className="kv-k">Local NVM buffer</span>
-            <span
-              className="kv-v"
-              style={{ color: node.localBufferCount > 0 ? 'var(--warn)' : 'var(--text)' }}
-            >
-              {node.localBufferCount} frames
-            </span>
-          </div>
-          <div className="kv-item">
-            <span className="kv-k">Error / delay</span>
+            <span className="kv-k">Errors / delay</span>
             <span className="kv-v">
               {node.alive ? Math.round(node.errorRate * 100) : 100}% ·{' '}
               {node.delayPct ??
@@ -295,12 +365,21 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               %
             </span>
           </div>
+          <div className="kv-item">
+            <span className="kv-k">Saved offline</span>
+            <span
+              className="kv-v"
+              style={{ color: node.localBufferCount > 0 ? 'var(--warn)' : 'var(--text)' }}
+            >
+              {node.localBufferCount} msgs
+            </span>
+          </div>
         </div>
 
         {(node.role === 'SOURCE' || node.role === 'PARENT') && (
           <div style={{ marginTop: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
-              <span style={{ color: 'var(--text-muted)' }}>Child load (85% shed gate)</span>
+              <span style={{ color: 'var(--text-muted)' }}>Connected load (pauses at 85%)</span>
               <span className="mono" style={{ color: loadColor, fontWeight: 600 }}>
                 {loadPct}%
               </span>
@@ -310,22 +389,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 className="load-bar-fill"
                 style={{ width: `${Math.min(100, loadPct)}%`, background: loadColor }}
               />
-              <div className="load-bar-limit" title="85% load shedding threshold" />
+              <div className="load-bar-limit" title="85% capacity limit" />
             </div>
           </div>
         )}
       </div>
 
-      {/* S(p) Parent Candidates */}
+      {/* Backup Parent Options */}
       {node.role !== 'SOURCE' && (
         <div className="pane-section">
           <div className="section-hdr">
-            <span className="section-title">Parent candidates S(p)</span>
-            <span className="section-meta">+15 hysteresis</span>
+            <span className="section-title">Backup parent options</span>
+            <span className="section-meta">Best score wins</span>
           </div>
           {candidates.length === 0 ? (
             <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-              No RF parent candidates in range.
+              No other parent devices are in range right now.
             </div>
           ) : (
             candidates.map((c) => (
@@ -338,8 +417,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <div className="cand-top">
                   <div style={{ fontSize: 13, fontWeight: 600 }}>
                     <span className="mono">{c.candId}</span>{' '}
-                    <span className="mono" style={{ color: 'var(--text-muted)', fontWeight: 400, fontSize: 12 }}>
-                      d{c.candDepth} · {c.rssiDbm} dBm
+                    <span
+                      className="mono"
+                      style={{ color: 'var(--text-muted)', fontWeight: 400, fontSize: 12 }}
+                    >
+                      L{c.candDepth} · {c.rssiDbm} dBm
                     </span>
                   </div>
                   {c.eligible ? (
@@ -351,12 +433,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         color: c.isCurrent ? 'var(--accent)' : 'var(--ok)',
                       }}
                     >
-                      {c.score.toFixed(1)}
-                      {c.isCurrent ? ' · Current' : c.beatsHysteresis ? ' · +15' : ''}
+                      {c.score.toFixed(1)} pts
+                      {c.isCurrent ? ' · Active' : c.beatsHysteresis ? ' · Better' : ''}
                     </span>
                   ) : (
-                    <span className="mono" style={{ fontSize: 12, color: 'var(--fault)' }}>
-                      {c.rejectReason}
+                    <span style={{ fontSize: 12, color: 'var(--fault)' }}>
+                      {formatRejectReason(c.rejectReason)}
                     </span>
                   )}
                 </div>
@@ -364,25 +446,25 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 {c.eligible && (
                   <div className="cand-bars">
                     <div>
-                      <div>Link {c.linkQ.toFixed(0)}</div>
+                      <div>Signal {c.linkQ.toFixed(0)}</div>
                       <div className="mini-bar">
                         <div style={{ width: `${c.linkQ}%`, background: 'var(--accent)' }} />
                       </div>
                     </div>
                     <div>
-                      <div>Depth {c.depthBonus.toFixed(0)}</div>
+                      <div>Layer {c.depthBonus.toFixed(0)}</div>
                       <div className="mini-bar">
                         <div style={{ width: `${c.depthBonus}%`, background: 'var(--ok)' }} />
                       </div>
                     </div>
                     <div>
-                      <div>Load {c.loadHeadroom.toFixed(0)}</div>
+                      <div>Room {c.loadHeadroom.toFixed(0)}</div>
                       <div className="mini-bar">
                         <div style={{ width: `${c.loadHeadroom}%`, background: 'var(--warn)' }} />
                       </div>
                     </div>
                     <div>
-                      <div>Stab {c.stability.toFixed(0)}</div>
+                      <div>Steady {c.stability.toFixed(0)}</div>
                       <div className="mini-bar">
                         <div style={{ width: `${c.stability}%`, background: 'var(--text-muted)' }} />
                       </div>
@@ -395,44 +477,40 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
       )}
 
-      {/* Wire Frame Inspector */}
+      {/* Latest Message Details */}
       {wireFrame && (
         <div className="pane-section">
           <div className="section-hdr">
-            <span className="section-title">Wire frame</span>
-            <span className="mono section-meta">{wireFrame.totalBytes} B</span>
+            <span className="section-title">Latest message</span>
+            <span className="mono section-meta">{wireFrame.totalBytes} bytes</span>
           </div>
           <div className="wire-box">
             <div className="wire-row">
-              <span>Version / type</span>
+              <span>Type</span>
               <span className="mono" style={{ color: 'var(--text)' }}>
-                {wireFrame.version} · {wireFrame.type} ({wireFrame.typeHex})
+                {wireFrame.type}
               </span>
             </div>
             <div className="wire-row">
-              <span>Route</span>
+              <span>Path</span>
               <span className="mono" style={{ color: 'var(--text)' }}>
                 {wireFrame.srcId} → {wireFrame.dstId}
               </span>
             </div>
             <div className="wire-row">
-              <span>Epoch / seq</span>
+              <span>Version / msg #</span>
               <span className="mono">
-                e{wireFrame.epoch} · #{wireFrame.seqNum}
+                v{wireFrame.epoch} · #{wireFrame.seqNum}
               </span>
             </div>
             <div className="wire-row">
               <span>Flags</span>
               <span className="mono" style={{ color: 'var(--warn)' }}>
-                {wireFrame.flags.join(' | ')}
+                {wireFrame.flags.join(', ')}
               </span>
             </div>
             <div className="wire-row">
-              <span>HMAC-8</span>
-              <span className="mono">{wireFrame.hmacHex}</span>
-            </div>
-            <div className="wire-row">
-              <span>CRC-16</span>
+              <span>Checksum</span>
               <span className="mono" style={{ color: 'var(--ok)' }}>
                 {wireFrame.crc16Hex}
               </span>

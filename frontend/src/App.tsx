@@ -12,11 +12,11 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { ContractModal } from './components/ContractModal';
 
 const SCENARIOS: Array<{ id: ScenarioId; label: string }> = [
-  { id: 'NOMINAL', label: 'Nominal (13 nodes)' },
-  { id: 'S1_BRIDGE', label: '1. Uplink bridge' },
-  { id: 'S2_SHORTCUT', label: '2. Shortcut promote' },
-  { id: 'S3_CASCADE', label: '3. Cascade CB + fence' },
-  { id: 'S4_ISOLATED', label: '4. Isolated buffer' },
+  { id: 'NOMINAL', label: 'Normal (13 devices)' },
+  { id: 'S1_BRIDGE', label: '1. Link cut (reroute)' },
+  { id: 'S2_SHORTCUT', label: '2. Parent crash (shortcut)' },
+  { id: 'S3_CASCADE', label: '3. Crash + bad parent' },
+  { id: 'S4_ISOLATED', label: '4. Cut-off island' },
 ];
 
 export const App: React.FC = () => {
@@ -200,15 +200,15 @@ export const App: React.FC = () => {
 
         <div className="telemetry-strip">
           <div className="telem-pill">
-            <span className="telem-label">Tick</span>
+            <span className="telem-label">Step</span>
             <span className="telem-val accent">{String(snapshot.tick).padStart(3, '0')}</span>
           </div>
           <div className="telem-pill">
-            <span className="telem-label">Nodes</span>
+            <span className="telem-label">Devices</span>
             <span className="telem-val">{nodeCount}</span>
           </div>
           <div className="telem-pill">
-            <span className="telem-label">Operational</span>
+            <span className="telem-label">Online</span>
             <span
               className={`telem-val ${
                 opPct === 100 ? 'ok' : opPct >= 50 ? 'warn' : 'crit'
@@ -218,7 +218,7 @@ export const App: React.FC = () => {
             </span>
           </div>
           <div className="telem-pill">
-            <span className="telem-label">Components</span>
+            <span className="telem-label">Groups</span>
             <span
               className={`telem-val ${
                 snapshot.audit.componentCount === 1 ? 'ok' : 'warn'
@@ -227,8 +227,11 @@ export const App: React.FC = () => {
               {snapshot.audit.componentCount}
             </span>
           </div>
-          <div className="telem-pill">
-            <span className="telem-label">SPOF</span>
+          <div
+            className="telem-pill"
+            title="Critical devices whose failure would split the network"
+          >
+            <span className="telem-label">Critical</span>
             <span className="telem-val warn">
               {snapshot.audit.articulationPoints.length}
             </span>
@@ -301,7 +304,7 @@ export const App: React.FC = () => {
             className="transport-btn primary"
             onClick={() => dispatchCommand({ action: 'step_tick' })}
           >
-            Step tick
+            Next step
           </button>
           <button
             className={`transport-btn ${autoRun ? 'active' : ''}`}
@@ -313,7 +316,7 @@ export const App: React.FC = () => {
             className="transport-btn"
             onClick={() => dispatchCommand({ action: 'compress_depth' })}
           >
-            Compress depth
+            Shorten paths
           </button>
           <button
             className="transport-btn"
@@ -346,14 +349,14 @@ export const App: React.FC = () => {
         onToggleUplink={(a, b) => dispatchCommand({ action: 'toggle_link', a, b })}
       />
 
-      {/* Bottom Dock: Structural Audit + Event Stream */}
+      {/* Bottom Dock: Network Health Check + Activity Log */}
       <section className="bottom-dock">
         <div className="audit-panel">
           <div className="section-hdr" style={{ marginBottom: 6 }}>
-            <span className="section-title">Structural audit</span>
+            <span className="section-title">Network health check</span>
           </div>
           <div className="audit-row">
-            <span style={{ color: 'var(--text-muted)' }}>Single point of failure</span>
+            <span style={{ color: 'var(--text-muted)' }}>Critical devices</span>
             <span className="mono" style={{ color: 'var(--warn)', fontWeight: 600 }}>
               {snapshot.audit.articulationPoints.length > 0
                 ? snapshot.audit.articulationPoints.join(', ')
@@ -361,7 +364,7 @@ export const App: React.FC = () => {
             </span>
           </div>
           <div className="audit-row">
-            <span style={{ color: 'var(--text-muted)' }}>Isolates</span>
+            <span style={{ color: 'var(--text-muted)' }}>Disconnected</span>
             <span
               className="mono"
               style={{
@@ -374,7 +377,7 @@ export const App: React.FC = () => {
             </span>
           </div>
           <div className="audit-row">
-            <span style={{ color: 'var(--text-muted)' }}>Leaves</span>
+            <span style={{ color: 'var(--text-muted)' }}>End devices</span>
             <span className="mono" style={{ color: 'var(--text)' }}>
               {snapshot.audit.leaves.length > 0
                 ? snapshot.audit.leaves.join(', ')
@@ -385,7 +388,7 @@ export const App: React.FC = () => {
 
         <div className="log-panel">
           <div className="log-header">
-            <span className="section-title">Protocol event stream</span>
+            <span className="section-title">Activity log</span>
             <span className="section-meta">
               {snapshot.logs.length} events
             </span>
